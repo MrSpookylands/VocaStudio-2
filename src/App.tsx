@@ -159,6 +159,7 @@ export default function App() {
   const [showFLBridgeModal, setShowFLBridgeModal] = useState(false);
   const [showPresetsModal, setShowPresetsModal] = useState(false);
   const [showPatchNotesModal, setShowPatchNotesModal] = useState(false);
+  const [hasDesktopUpdate, setHasDesktopUpdate] = useState(false);
   const [currentVspPath, setCurrentVspPath] = useState<string | null>(null);
   const currentVspName = useMemo(
     () => (currentVspPath ? currentVspPath.split(/[/\\]/).pop() || null : null),
@@ -1403,9 +1404,32 @@ export default function App() {
       }
     });
 
+    const unsubUpdater = desktop.onUpdaterStateChanged?.((snap) => {
+      const avail =
+        snap.status === 'available' || snap.status === 'ready-to-install';
+      setHasDesktopUpdate(avail);
+    });
+
+    desktop
+      .getUpdaterState?.()
+      .then((snap) => {
+        const avail =
+          snap.status === 'available' || snap.status === 'ready-to-install';
+        setHasDesktopUpdate(avail);
+        if (snap.justUpdatedFromVersion) {
+          showToast(
+            `Updated VocaStudio from v${snap.justUpdatedFromVersion} to v${snap.installedVersion}.`
+          );
+        }
+      })
+      .catch(() => {
+        // Ignore updater probe errors on older builds
+      });
+
     return () => {
       unsubOpen();
       unsubMenu();
+      unsubUpdater?.();
     };
   }, [
     applyLoadedVspProject,
@@ -1428,6 +1452,7 @@ export default function App() {
         onOpenPresets={() => setShowPresetsModal(true)}
         onOpenFLBridge={() => setShowFLBridgeModal(true)}
         onOpenExport={() => setShowExportModal(true)}
+        hasDesktopUpdate={hasDesktopUpdate}
         engine={project.engine}
       />
 

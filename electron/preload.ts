@@ -23,6 +23,22 @@ contextBridge.exposeInMainWorld('vocastudioDesktop', {
   getFlServerStatus: () => ipcRenderer.invoke('vocastudio:fl-server-status'),
   startFlServer: () => ipcRenderer.invoke('vocastudio:fl-server-start'),
   stopFlServer: () => ipcRenderer.invoke('vocastudio:fl-server-stop'),
+  getUpdaterState: () => ipcRenderer.invoke('vocastudio:updater-get-state'),
+  checkForUpdates: (silent?: boolean) =>
+    ipcRenderer.invoke('vocastudio:updater-check', Boolean(silent)),
+  downloadUpdate: () => ipcRenderer.invoke('vocastudio:updater-download'),
+  cancelUpdateDownload: () => ipcRenderer.invoke('vocastudio:updater-cancel'),
+  installUpdateAndRestart: () => ipcRenderer.invoke('vocastudio:updater-install'),
+  saveUpdaterSettings: (patch: unknown) =>
+    ipcRenderer.invoke('vocastudio:updater-save-settings', patch),
+  skipUpdateVersion: (version: string | null) =>
+    ipcRenderer.invoke('vocastudio:updater-skip-version', version),
+  onUpdaterStateChanged: (cb: (state: unknown) => void) => {
+    const handler = (_event: IpcRendererEvent, state: unknown) => cb(state);
+    ipcRenderer.on('vocastudio:updater-state-changed', handler);
+    return () =>
+      ipcRenderer.removeListener('vocastudio:updater-state-changed', handler);
+  },
   onMenuCommand: (cb: (command: string) => void) => {
     const handler = (_event: IpcRendererEvent, command: string) => cb(command);
     ipcRenderer.on('vocastudio:menu-command', handler);

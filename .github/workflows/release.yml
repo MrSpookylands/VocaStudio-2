@@ -1,0 +1,140 @@
+name: Release Windows Desktop
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Release tag to publish (e.g. v1.7.1)'
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    name: Build Windows Artifacts & Publish Release
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+
+      - name: Install dependencies
+        shell: pwsh
+        run: |
+          if (Test-Path "bun.lock") {
+            bun install --frozen-lockfile
+            if ($LASTEXITCODE -ne 0) { bun install }
+          } else {
+            npm install --no-audit --no-fund
+          }
+
+      - name: Resolve version and release tag
+        id: meta
+        shell: pwsh
+        run: |
+          $pkg = Get-Content -Raw "package.json" | ConvertFrom-Json
+          $ver = $pkg.version
+          $tag = if ("${{ github.event_name }}" -eq "workflow_dispatch" -and "${{ inputs.release_tag }}") {
+            "${{ inputs.release_tag }}"
+          } elseif ("${{ github.ref_type }}" -eq "tag") {
+            "${{ github.ref_name }}"
+          } else {
+            "v$ver"
+          }
+          "version=$ver" >> $env:GITHUB_OUTPUT
+          "tag=$tag" >> $env:GITHUB_OUTPUT
+          "tag_clean=$($tag -replace '^v','')" >> $env:GITHUB_OUTPUT
+
+      - name: Build web bundle and Electron main/preload
+        shell: pwsh
+        env:
+          VOCASTUDIO_GITHUB_REPO: ${{ github.repository }}
+          VOCASTUDIO_DEFAULT_WEB_URL: ${{ vars.VOCASTUDIO_DEFAULT_WEB_URL }}
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+        run: npm run build:desktop
+
+      - name: Build unpacked Windows runtime and zip/patch artifacts
+        shell: pwsh
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+        run: |
+          npx electron-builder --win --x64 --dir
+          node scripts/prepare-github-release.mjs
+
+      - name: Build Windows portable and NSIS installer executables
+        shell: pwsh
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+        run: |
+          npx electron-builder --win portable nsis --x64
+          node scripts/prepare-github-release.mjs --checksums-only
+
+      - name: Generate release notes body
+        shell: pwsh
+        run: |
+          $ver = "${{ steps.meta.outputs.version }}"
+          $body = @(
+            "## VocaStudio v$ver",
+            "",
+            "### Downloads",
+            "| File | Description |",
+            "| --- | --- |",
+            "| ``VocaStudio-Windows-x64.zip`` | Ready-to-run Windows folder (extract and double-click ``VocaStudio.exe``; supports fast in-app ``app.asar`` patches). |",
+            "| ``VocaStudio-Portable-$ver.exe`` | Single-file portable Windows executable. |",
+            "| ``VocaStudio-Setup-$ver.exe`` | Standard Windows installer with Start Menu/Desktop shortcuts and ``.vsp`` file association. |",
+            "| ``app.asar`` | Small app-only update patch used by VocaStudio's in-app auto-updater when the Electron runtime matches. |",
+            "| ``update-manifest.json`` | Signed-size/SHA-256 update metadata checked automatically by ``VocaStudio.exe``. |",
+            "| ``SHA256SUMS.txt`` | SHA-256 checksums for every release artifact. |",
+            "",
+            "### Included Capabilities",
+            "- Deterministic vocal phrasing & tuning for Synthesizer V (``.svp``), OpenUTAU (``.ustx``), Vocaloid 5-7 (``.vpr``), Vocaloid 4 / Piapro Studio (``.vsqx``), and MIDI (``.mid`` / ``.midi``).",
+            "- FL Studio compatibility: ``.pyscript`` Piano Roll scripts, Fruity HTML NoteBook launcher, and opt-in loopback-only (``127.0.0.1``) Local Host.",
+            "- Song Import with enhanced LRC lyric sync and deterministic YIN DSP vocal pitch tracking.",
+            "- Native Windows Open/Save dialogs and ``.vsp`` project files.",
+            "- In-app Windows Desktop auto-updater (Published Web URL + GitHub Releases, SHA-256 verification, safe rollback swap)."
+          ) -join "`n"
+          Set-Content -Path "release-body.md" -Value $body -Encoding utf8
+
+      - name: Verify release artifacts exist
+        shell: pwsh
+        run: |
+          Get-ChildItem -Path "release" -File | Select-Object Name, Length | Format-Table -AutoSize
+          $required = @(
+            "release/VocaStudio-Windows-x64.zip",
+            "release/app.asar",
+            "release/update-manifest.json",
+            "release/SHA256SUMS.txt"
+          )
+          foreach ($f in $required) {
+            if (-not (Test-Path -LiteralPath $f)) { throw "Missing required artifact: $f" }
+          }
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: VocaStudio ${{ steps.meta.outputs.tag }}
+          body_path: release-body.md
+          draft: false
+          prerelease: false
+          generate_release_notes: true
+          files: |
+            release/VocaStudio-Windows-x64.zip
+            release/VocaStudio-Portable-*.exe
+            release/VocaStudio-Setup-*.exe
+            release/app.asar
+            release/update-manifest.json
+            release/SHA256SUMS.txt

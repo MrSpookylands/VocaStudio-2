@@ -16,6 +16,7 @@ import {
   resolveSongLinkOrQuery,
   safeFetchBinary,
 } from '../shared/songLinkService';
+import { DesktopUpdaterService } from './updaterService';
 
 interface WindowBoundsState {
   width: number;
@@ -59,6 +60,7 @@ let lastProjectDir = '';
 let lastExportDir = '';
 let pendingOpenProjectPath: string | null = extractVspArg(process.argv);
 const authorizedProjectPaths = new Set<string>();
+const desktopUpdater = new DesktopUpdaterService(() => mainWindow);
 
 interface FlLocalServerStatus {
   running: boolean;
@@ -804,6 +806,52 @@ function registerIpcHandlers(): void {
     validateIpcSender(event);
     return await stopFlLocalServer();
   });
+
+  ipcMain.handle('vocastudio:updater-get-state', (event) => {
+    validateIpcSender(event);
+    return desktopUpdater.getState();
+  });
+
+  ipcMain.handle('vocastudio:updater-check', async (event, silent: boolean) => {
+    validateIpcSender(event);
+    return await desktopUpdater.checkForUpdates(Boolean(silent));
+  });
+
+  ipcMain.handle('vocastudio:updater-download', async (event) => {
+    validateIpcSender(event);
+    return await desktopUpdater.downloadUpdate();
+  });
+
+  ipcMain.handle('vocastudio:updater-cancel', (event) => {
+    validateIpcSender(event);
+    return desktopUpdater.cancelDownload();
+  });
+
+  ipcMain.handle('vocastudio:updater-install', async (event) => {
+    validateIpcSender(event);
+    return await desktopUpdater.installAndRestart();
+  });
+
+  ipcMain.handle(
+    'vocastudio:updater-save-settings',
+    async (
+      event,
+      patch: { webBaseUrl?: string; githubRepo?: string; autoCheckOnLaunch?: boolean }
+    ) => {
+      validateIpcSender(event);
+      return await desktopUpdater.saveSettings(patch || {});
+    }
+  );
+
+  ipcMain.handle(
+    'vocastudio:updater-skip-version',
+    async (event, version: string | null) => {
+      validateIpcSender(event);
+      return await desktopUpdater.skipVersion(
+        typeof version === 'string' && version.trim() ? version.trim() : null
+      );
+    }
+  );
 }
 
 const gotSingleInstanceLock = app.requestSingleInstanceLock();
@@ -831,6 +879,7 @@ if (!gotSingleInstanceLock) {
     buildAppMenu();
     registerIpcHandlers();
     await createMainWindow();
+    void desktopUpdater.init();
   });
 
   app.on('before-quit', () => {

@@ -1,7 +1,9 @@
 import { spawn } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
+import type { DesktopUpdateManifest } from '../shared/updateTypes.ts';
 
 export type DesktopBuildStatus = 'idle' | 'building' | 'ready' | 'error';
 
@@ -23,6 +25,11 @@ export interface DesktopBuildStateResponse {
   fileName: string;
   fileSizeBytes: number | null;
   entryCount: number | null;
+  patchFileName: string | null;
+  patchSizeBytes: number | null;
+  patchSha256: string | null;
+  zipSha256: string | null;
+  manifestReady: boolean;
   version: string;
   error: string | null;
   stages: DesktopBuildStage[];
@@ -31,19 +38,30 @@ export interface DesktopBuildStateResponse {
 interface BuildMetaFile {
   format?: string;
   version: string;
+  electronVersion?: string;
   completedAt: string;
   fileSizeBytes: number;
+  zipSha256?: string;
+  patchSizeBytes?: number;
+  patchSha256?: string;
   entryCount?: number;
   fileName: string;
 }
 
-const ZIP_FORMAT_TAG = 'win-zip-v2';
+const ZIP_FORMAT_TAG = 'win-zip-v3';
 const ROOT_DIR = path.resolve(process.cwd());
 const RELEASE_DIR = path.join(ROOT_DIR, 'release');
 const WIN_UNPACKED_DIR = path.join(RELEASE_DIR, 'win-unpacked');
 const ZIP_FILE_NAME = 'VocaStudio-Windows-x64.zip';
 const ZIP_PATH = path.join(RELEASE_DIR, ZIP_FILE_NAME);
 const ZIP_TMP_PATH = path.join(RELEASE_DIR, `${ZIP_FILE_NAME}.tmp`);
+const PATCH_FILE_NAME = 'app.asar';
+const PATCH_PATH = path.join(RELEASE_DIR, PATCH_FILE_NAME);
+const PATCH_TMP_PATH = path.join(RELEASE_DIR, `${PATCH_FILE_NAME}.tmp`);
+const MANIFEST_FILE_NAME = 'update-manifest.json';
+const MANIFEST_PATH = path.join(RELEASE_DIR, MANIFEST_FILE_NAME);
+const CHECKSUMS_FILE_NAME = 'SHA256SUMS.txt';
+const CHECKSUMS_PATH = path.join(RELEASE_DIR, CHECKSUMS_FILE_NAME);
 const META_PATH = path.join(RELEASE_DIR, 'desktop-build-meta.json');
 
 const STAGE_LABELS = [
@@ -64,6 +82,10 @@ interface InternalState {
   completedAtMs: number | null;
   fileSizeBytes: number | null;
   entryCount: number | null;
+  patchSizeBytes: number | null;
+  patchSha256: string | null;
+  zipSha256: string | null;
+  manifestReady: boolean;
   version: string;
   error: string | null;
 }
@@ -74,10 +96,53 @@ function readPackageVersion(): string {
     const parsed = JSON.parse(raw) as { version?: string };
     return typeof parsed.version === 'string' && parsed.version.trim()
       ? parsed.version.trim()
-      : '1.7.0';
+      : '1.7.1';
   } catch {
-    return '1.7.0';
+    return '1.7.1';
   }
+}
+
+function readInstalledElectronVersion(): string {
+  try {
+    const raw = fs.readFileSync(
+      path.join(ROOT_DIR, 'node_modules', 'electron', 'package.json'),
+      'utf-8'
+    );
+    const parsed = JSON.parse(raw) as { version?: string };
+    return typeof parsed.version === 'string' ? parsed.version.trim() : '';
+  } catch {
+    return '';
+  }
+}
+
+function readLatestReleaseNotes(): string[] {
+  try {
+    const src = fs.readFileSync(
+      path.join(ROOT_DIR, 'src', 'data', 'patchNotes.ts'),
+      'utf-8'
+    );
+    const changesBlock = /changes:\s*\[([\s\S]*?)\]\s*,/.exec(src);
+    if (!changesBlock) return [];
+    const items: string[] = [];
+    const strRegex = /'((?:\\'|[^'])*)'/g;
+    let m: RegExpExecArray | null;
+    while ((m = strRegex.exec(changesBlock[1])) !== null && items.length < 8) {
+      items.push(m[1].replace(/\\'/g, "'"));
+    }
+    return items;
+  } catch {
+    return [];
+  }
+}
+
+async function computeFileSha256(filePath: string): Promise<string> {
+  return await new Promise<string>((resolve, reject) => {
+    const hash = crypto.createHash('sha256');
+    const stream = fs.createReadStream(filePath);
+    stream.on('data', (chunk) => hash.update(chunk));
+    stream.on('error', reject);
+    stream.on('end', () => resolve(hash.digest('hex')));
+  });
 }
 
 const state: InternalState = {
@@ -89,6 +154,10 @@ const state: InternalState = {
   completedAtMs: null,
   fileSizeBytes: null,
   entryCount: null,
+  patchSizeBytes: null,
+  patchSha256: null,
+  zipSha256: null,
+  manifestReady: false,
   version: readPackageVersion(),
   error: null,
 };
@@ -162,6 +231,13 @@ function hydrateCachedBuild(): void {
     state.progress = 100;
     state.fileSizeBytes = stat.size;
     state.entryCount = typeof meta.entryCount === 'number' ? meta.entryCount : null;
+    state.patchSizeBytes =
+      typeof meta.patchSizeBytes === 'number' ? meta.patchSizeBytes : null;
+    state.patchSha256 =
+      typeof meta.patchSha256 === 'string' ? meta.patchSha256 : null;
+    state.zipSha256 = typeof meta.zipSha256 === 'string' ? meta.zipSha256 : null;
+    state.manifestReady =
+      fs.existsSync(MANIFEST_PATH) && fs.existsSync(PATCH_PATH);
     state.completedAtMs = meta.completedAt
       ? Date.parse(meta.completedAt)
       : stat.mtimeMs;
@@ -388,6 +464,14 @@ async function executeDesktopBuild(): Promise<void> {
       'utf-8'
     );
 
+    // Copy resources/app.asar out as a standalone ~1 MB in-app patch artifact
+    const unpackedAsarPath = path.join(WIN_UNPACKED_DIR, 'resources', 'app.asar');
+    await fsp.rm(PATCH_TMP_PATH, { force: true });
+    await fsp.copyFile(unpackedAsarPath, PATCH_TMP_PATH);
+    await fsp.rename(PATCH_TMP_PATH, PATCH_PATH);
+    const patchStat = await fsp.stat(PATCH_PATH);
+    const patchSha256 = await computeFileSha256(PATCH_PATH);
+
     // Stage 4: Windows-native zip compression + integrity check
     state.stageIndex = 3;
     state.stageLabel = STAGE_LABELS[3];
@@ -397,14 +481,52 @@ async function executeDesktopBuild(): Promise<void> {
 
     await fsp.rename(ZIP_TMP_PATH, ZIP_PATH);
     const zipStat = await fsp.stat(ZIP_PATH);
+    const zipSha256 = await computeFileSha256(ZIP_PATH);
     await fsp.rm(WIN_UNPACKED_DIR, { recursive: true, force: true });
 
     const completedAtMs = Date.now();
+    const completedIso = new Date(completedAtMs).toISOString();
+    const electronVersion = readInstalledElectronVersion();
+    const releaseNotes = readLatestReleaseNotes();
+
+    const manifest: DesktopUpdateManifest = {
+      version,
+      electronVersion,
+      releasedAt: completedIso,
+      releaseNotes,
+      patch: {
+        fileName: PATCH_FILE_NAME,
+        sizeBytes: patchStat.size,
+        sha256: patchSha256,
+        url: '/api/desktop-update/patch',
+      },
+      fullZip: {
+        fileName: ZIP_FILE_NAME,
+        sizeBytes: zipStat.size,
+        sha256: zipSha256,
+        url: '/api/desktop-build/download',
+      },
+    };
+    const manifestTmp = `${MANIFEST_PATH}.tmp`;
+    await fsp.writeFile(manifestTmp, JSON.stringify(manifest, null, 2), 'utf-8');
+    await fsp.rename(manifestTmp, MANIFEST_PATH);
+
+    const checksumsText = [
+      `${patchSha256}  ${PATCH_FILE_NAME}`,
+      `${zipSha256}  ${ZIP_FILE_NAME}`,
+      '',
+    ].join('\n');
+    await fsp.writeFile(CHECKSUMS_PATH, checksumsText, 'utf-8');
+
     const meta: BuildMetaFile = {
       format: ZIP_FORMAT_TAG,
       version,
-      completedAt: new Date(completedAtMs).toISOString(),
+      electronVersion,
+      completedAt: completedIso,
       fileSizeBytes: zipStat.size,
+      zipSha256,
+      patchSizeBytes: patchStat.size,
+      patchSha256,
       entryCount,
       fileName: ZIP_FILE_NAME,
     };
@@ -417,9 +539,14 @@ async function executeDesktopBuild(): Promise<void> {
     state.completedAtMs = completedAtMs;
     state.fileSizeBytes = zipStat.size;
     state.entryCount = entryCount;
+    state.patchSizeBytes = patchStat.size;
+    state.patchSha256 = patchSha256;
+    state.zipSha256 = zipSha256;
+    state.manifestReady = true;
     state.error = null;
   } catch (err) {
     await fsp.rm(ZIP_TMP_PATH, { force: true }).catch(() => {});
+    await fsp.rm(PATCH_TMP_PATH, { force: true }).catch(() => {});
     state.status = 'error';
     state.error =
       err instanceof Error
@@ -466,6 +593,11 @@ export function getDesktopBuildStatus(): DesktopBuildStateResponse {
     fileName: ZIP_FILE_NAME,
     fileSizeBytes: state.fileSizeBytes,
     entryCount: state.entryCount,
+    patchFileName: state.manifestReady ? PATCH_FILE_NAME : null,
+    patchSizeBytes: state.patchSizeBytes,
+    patchSha256: state.patchSha256,
+    zipSha256: state.zipSha256,
+    manifestReady: state.manifestReady,
     version: state.version,
     error: state.error,
     stages,
@@ -519,6 +651,58 @@ export function resolveReadyDesktopZipPath(): {
       fileName: ZIP_FILE_NAME,
       sizeBytes: stat.size,
     };
+  } catch {
+    return null;
+  }
+}
+
+export function getDesktopUpdateManifest(): DesktopUpdateManifest | null {
+  hydrateCachedBuild();
+  if (state.status !== 'ready') return null;
+  try {
+    const raw = fs.readFileSync(MANIFEST_PATH, 'utf-8');
+    return JSON.parse(raw) as DesktopUpdateManifest;
+  } catch {
+    return null;
+  }
+}
+
+export function resolveReadyPatchAsarPath(): {
+  filePath: string;
+  fileName: string;
+  sizeBytes: number;
+} | null {
+  hydrateCachedBuild();
+  if (state.status !== 'ready') return null;
+  const resolved = path.resolve(PATCH_PATH);
+  const safeRoot = path.resolve(RELEASE_DIR) + path.sep;
+  if (!resolved.startsWith(safeRoot)) return null;
+  try {
+    const stat = fs.statSync(resolved);
+    if (!stat.isFile() || stat.size <= 0) return null;
+    return {
+      filePath: resolved,
+      fileName: PATCH_FILE_NAME,
+      sizeBytes: stat.size,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function resolveReadyChecksumsPath(): {
+  filePath: string;
+  fileName: string;
+} | null {
+  hydrateCachedBuild();
+  if (state.status !== 'ready') return null;
+  const resolved = path.resolve(CHECKSUMS_PATH);
+  const safeRoot = path.resolve(RELEASE_DIR) + path.sep;
+  if (!resolved.startsWith(safeRoot)) return null;
+  try {
+    const stat = fs.statSync(resolved);
+    if (!stat.isFile() || stat.size <= 0) return null;
+    return { filePath: resolved, fileName: CHECKSUMS_FILE_NAME };
   } catch {
     return null;
   }

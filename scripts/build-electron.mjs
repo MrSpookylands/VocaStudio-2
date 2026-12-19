@@ -27,6 +27,14 @@ await Promise.all([
     external: ['electron'],
     sourcemap: false,
     minify: true,
+    define: {
+      'process.env.VOCASTUDIO_DEFAULT_WEB_URL': JSON.stringify(
+        process.env.VOCASTUDIO_DEFAULT_WEB_URL || ''
+      ),
+      'process.env.VOCASTUDIO_GITHUB_REPO': JSON.stringify(
+        process.env.VOCASTUDIO_GITHUB_REPO || ''
+      ),
+    },
   }),
   build({
     entryPoints: [path.join(root, 'electron', 'preload.ts')],

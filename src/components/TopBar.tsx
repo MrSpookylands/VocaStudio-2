@@ -17,6 +17,7 @@ interface TopBarProps {
   onOpenPresets: () => void;
   onOpenFLBridge: () => void;
   onOpenExport: () => void;
+  hasDesktopUpdate?: boolean;
   engine: SynthEngine;
 }
 
@@ -28,6 +29,7 @@ export function TopBar({
   onOpenPresets,
   onOpenFLBridge,
   onOpenExport,
+  hasDesktopUpdate = false,
   engine,
 }: TopBarProps) {
   const engineLabel = SYNTH_PROFILES[engine].shortName;
@@ -106,13 +108,20 @@ export function TopBar({
         <button
           type="button"
           onClick={() => onSelectTab('desktop-app')}
-          className={`whitespace-nowrap shrink-0 transition-colors cursor-pointer py-1 border-b-2 ${
+          className={`whitespace-nowrap shrink-0 transition-colors cursor-pointer py-1 border-b-2 flex items-center gap-1.5 ${
             activeTab === 'desktop-app'
               ? 'text-[#F1F5F9] border-[#38BDF8]'
               : 'text-[#94A3B8] border-transparent hover:text-[#F1F5F9]'
           }`}
         >
-          Desktop App
+          <span>Desktop App</span>
+          {hasDesktopUpdate && (
+            <span
+              className="w-1.5 h-1.5 rounded-full bg-[#38BDF8]"
+              aria-label="Update available"
+              title="Desktop update available"
+            />
+          )}
         </button>
         <button
           type="button"

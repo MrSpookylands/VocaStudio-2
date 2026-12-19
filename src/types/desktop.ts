@@ -1,3 +1,8 @@
+import type {
+  DesktopUpdaterSettings,
+  DesktopUpdateStateSnapshot,
+} from '../../shared/updateTypes';
+
 export interface FileDialogFilter {
   name: string;
   extensions: string[];
@@ -82,6 +87,16 @@ export interface VocaStudioDesktopAPI {
   getFlServerStatus: () => Promise<FlLocalServerStatus>;
   startFlServer: () => Promise<FlLocalServerStatus>;
   stopFlServer: () => Promise<FlLocalServerStatus>;
+  getUpdaterState: () => Promise<DesktopUpdateStateSnapshot>;
+  checkForUpdates: (silent?: boolean) => Promise<DesktopUpdateStateSnapshot>;
+  downloadUpdate: () => Promise<DesktopUpdateStateSnapshot>;
+  cancelUpdateDownload: () => Promise<DesktopUpdateStateSnapshot>;
+  installUpdateAndRestart: () => Promise<{ ok: boolean; error?: string }>;
+  saveUpdaterSettings: (
+    patch: Partial<Pick<DesktopUpdaterSettings, 'webBaseUrl' | 'githubRepo' | 'autoCheckOnLaunch'>>
+  ) => Promise<DesktopUpdateStateSnapshot>;
+  skipUpdateVersion: (version: string | null) => Promise<DesktopUpdateStateSnapshot>;
+  onUpdaterStateChanged: (cb: (state: DesktopUpdateStateSnapshot) => void) => () => void;
   onMenuCommand: (cb: (command: DesktopMenuCommand) => void) => () => void;
   onOpenProjectFromOS: (
     cb: (payload: DesktopOpenedProjectPayload) => void

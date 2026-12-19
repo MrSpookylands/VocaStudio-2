@@ -6,7 +6,10 @@ import fs from 'node:fs';
 import { resolveSongLinkOrQuery, safeFetchBinary } from './server/songLinkService.ts';
 import {
   getDesktopBuildStatus,
+  getDesktopUpdateManifest,
+  resolveReadyChecksumsPath,
   resolveReadyDesktopZipPath,
+  resolveReadyPatchAsarPath,
   startDesktopBuild,
 } from './server/desktopBuildService.ts';
 
@@ -65,17 +68,14 @@ async function startServer() {
     res.json(startDesktopBuild(force));
   });
 
-  app.get('/api/desktop-build/download', (req, res) => {
-    const artifact = resolveReadyDesktopZipPath();
-    if (!artifact) {
-      res.status(404).json({
-        error: 'Windows desktop package has not been built yet.',
-      });
-      return;
-    }
-
+  function streamArtifactWithRange(
+    req: express.Request,
+    res: express.Response,
+    artifact: { filePath: string; fileName: string; sizeBytes: number },
+    contentType: string
+  ): void {
     const totalSize = artifact.sizeBytes;
-    res.setHeader('Content-Type', 'application/zip');
+    res.setHeader('Content-Type', contentType);
     res.setHeader(
       'Content-Disposition',
       `attachment; filename="${artifact.fileName}"`
@@ -99,7 +99,6 @@ async function startServer() {
       }
 
       if (match[1] === '') {
-        // Suffix range: bytes=-N
         const suffixLength = Number.parseInt(match[2], 10);
         if (!Number.isSafeInteger(suffixLength) || suffixLength <= 0) {
           res.setHeader('Content-Range', `bytes */${totalSize}`);
@@ -149,12 +148,65 @@ async function startServer() {
     });
     stream.on('error', () => {
       if (!res.headersSent) {
-        res.status(500).json({ error: 'Unable to stream desktop archive.' });
+        res.status(500).json({ error: 'Unable to stream requested artifact.' });
       } else {
         res.destroy();
       }
     });
     stream.pipe(res);
+  }
+
+  app.get('/api/desktop-build/download', (req, res) => {
+    const artifact = resolveReadyDesktopZipPath();
+    if (!artifact) {
+      res.status(404).json({
+        error: 'Windows desktop package has not been built yet.',
+      });
+      return;
+    }
+    streamArtifactWithRange(req, res, artifact, 'application/zip');
+  });
+
+  app.get('/api/desktop-update/manifest', (_req, res) => {
+    const manifest = getDesktopUpdateManifest();
+    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    if (!manifest) {
+      res.status(404).json({
+        error: 'Desktop update manifest is not available yet.',
+      });
+      return;
+    }
+    res.json(manifest);
+  });
+
+  app.get('/api/desktop-update/patch', (req, res) => {
+    const artifact = resolveReadyPatchAsarPath();
+    if (!artifact) {
+      res.status(404).json({
+        error: 'Desktop app.asar patch is not available yet.',
+      });
+      return;
+    }
+    streamArtifactWithRange(req, res, artifact, 'application/octet-stream');
+  });
+
+  app.get('/api/desktop-update/checksums', (_req, res) => {
+    const checksums = resolveReadyChecksumsPath();
+    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    if (!checksums) {
+      res.status(404).json({
+        error: 'Release checksums are not available yet.',
+      });
+      return;
+    }
+    res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+    res.setHeader(
+      'Content-Disposition',
+      `attachment; filename="${checksums.fileName}"`
+    );
+    res.sendFile(checksums.filePath);
   });
 
   if (process.env.NODE_ENV !== 'production') {
