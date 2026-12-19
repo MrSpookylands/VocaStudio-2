@@ -397,6 +397,7 @@ export function LyricConfigRail({
             <input
               id="bpm-input"
               type="number"
+              step="0.1"
               min={50}
               max={220}
               value={bpmDraft}
@@ -405,15 +406,24 @@ export function LyricConfigRail({
                 setBpmDraft(raw);
                 const parsed = Number(raw);
                 if (raw !== '' && Number.isFinite(parsed) && parsed >= 50 && parsed <= 220) {
-                  onChangeBpm(Math.round(parsed));
+                  const rounded = Math.round(parsed * 10) / 10;
+                  onChangeBpm(
+                    Math.abs(rounded - Math.round(rounded)) < 0.06
+                      ? Math.round(rounded)
+                      : rounded
+                  );
                 }
               }}
               onBlur={() => {
                 const parsed = Number(bpmDraft);
-                const clamped =
+                const rawClamped =
                   Number.isFinite(parsed) && bpmDraft.trim() !== ''
-                    ? Math.max(50, Math.min(220, Math.round(parsed)))
+                    ? Math.max(50, Math.min(220, Math.round(parsed * 10) / 10))
                     : bpm;
+                const clamped =
+                  Math.abs(rawClamped - Math.round(rawClamped)) < 0.06
+                    ? Math.round(rawClamped)
+                    : rawClamped;
                 setBpmDraft(String(clamped));
                 if (clamped !== bpm) {
                   onChangeBpm(clamped);

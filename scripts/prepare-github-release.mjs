@@ -312,6 +312,7 @@ function main() {
   }
 
   // Include any NSIS / Portable installers and VST3 plugin archives present in releaseDir
+  let portableAsset = null;
   const entries = fs.readdirSync(opts.releaseDir).sort();
   for (const name of entries) {
     if (name === ZIP_FILE_NAME) continue;
@@ -319,12 +320,20 @@ function main() {
       continue;
     }
     const fullPath = path.join(opts.releaseDir, name);
-    if (!fs.statSync(fullPath).isFile()) continue;
+    const stat = fs.statSync(fullPath);
+    if (!stat.isFile()) continue;
     const sha = sha256File(fullPath);
     checksumLines.push(`${sha}  ${name}`);
+    if (/^VocaStudio-Portable-.*\.exe$/i.test(name)) {
+      portableAsset = {
+        fileName: name,
+        sizeBytes: stat.size,
+        sha256: sha,
+      };
+    }
   }
 
-  if (!fullAsset && !patchAsset) {
+  if (!fullAsset && !patchAsset && !portableAsset) {
     throw new Error(`No release artifacts found in ${opts.releaseDir}.`);
   }
 
@@ -357,6 +366,7 @@ function main() {
     releaseNotes: notes,
     ...(patchAsset ? { patch: patchAsset } : {}),
     ...(fullAsset ? { fullZip: fullAsset } : {}),
+    ...(portableAsset ? { portableExe: portableAsset } : {}),
   };
 
   writeFileAtomic(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`);

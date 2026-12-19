@@ -37,6 +37,7 @@ export interface ApplySongLyricsPayload {
   lrcLines: LrcTimedLine[];
   bpm?: number;
   timeSignature?: TimeSignature;
+  musicalKey?: string;
 }
 
 export interface ApplySongPitchPayload {
@@ -47,6 +48,7 @@ export interface ApplySongPitchPayload {
   preserveRange: boolean;
   detectedBpm?: number;
   detectedTimeSignature?: TimeSignature;
+  musicalKey?: string;
 }
 
 interface SongImportPanelProps {
@@ -242,29 +244,40 @@ export function SongImportPanel({
       lrcLines: effectiveLrcLines,
       bpm: resolved?.bpm,
       timeSignature: resolved?.timeSignature,
+      musicalKey: resolved?.musicalKey,
     });
   };
 
   const handleCopyPitchOnly = async () => {
     if (!hasAudioSource) return;
-    if (!lyrics.trim()) {
+    const lyricsToUse = lyrics.trim() ? undefined : hasLyricsSource ? effectiveLyrics : undefined;
+    if (!lyrics.trim() && !lyricsToUse) {
       setErrorMsg(
-        'Enter lyrics in the left rail first (or use "Match Lyrics & Pitch" if this song resolved lyrics).'
+        'Enter lyrics in the left rail first (or resolve a song with lyrics and use "Match Lyrics & Pitch").'
       );
       return;
     }
     try {
       const pitchResult = await runYinPitchExtraction();
+      const chosenBpm = autoDetectBpm
+        ? localAudioFile
+          ? pitchResult.detectedBpm
+          : resolved?.bpm || pitchResult.detectedBpm
+        : undefined;
+      const chosenKey = localAudioFile ? undefined : resolved?.musicalKey;
       onApplyExtractedPitch({
         title: effectiveTitle,
+        lyrics: lyricsToUse,
+        lrcLines: lyricsToUse ? effectiveLrcLines : undefined,
         pitchResult,
         preserveRange: !foldToVoicebank,
-        detectedBpm: autoDetectBpm
-          ? resolved?.bpm || pitchResult.detectedBpm
-          : undefined,
+        detectedBpm: chosenBpm,
         detectedTimeSignature: autoDetectBpm
-          ? resolved?.timeSignature || pitchResult.detectedTimeSignature
+          ? localAudioFile
+            ? pitchResult.detectedTimeSignature
+            : resolved?.timeSignature || pitchResult.detectedTimeSignature
           : undefined,
+        musicalKey: chosenKey,
       });
     } catch (err) {
       setErrorMsg(
@@ -277,6 +290,11 @@ export function SongImportPanel({
     if (!hasAudioSource || !hasLyricsSource) return;
     try {
       const pitchResult = await runYinPitchExtraction();
+      const chosenBpm = autoDetectBpm
+        ? localAudioFile
+          ? pitchResult.detectedBpm
+          : resolved?.bpm || pitchResult.detectedBpm
+        : undefined;
       onApplyLyricsAndPitch({
         title: effectiveTitle,
         artist: resolved?.artist,
@@ -284,14 +302,15 @@ export function SongImportPanel({
         lrcLines: effectiveLrcLines,
         pitchResult,
         preserveRange: !foldToVoicebank,
-        bpm: resolved?.bpm,
-        timeSignature: resolved?.timeSignature,
-        detectedBpm: autoDetectBpm
-          ? resolved?.bpm || pitchResult.detectedBpm
-          : undefined,
+        bpm: localAudioFile ? undefined : resolved?.bpm,
+        timeSignature: localAudioFile ? undefined : resolved?.timeSignature,
+        detectedBpm: chosenBpm,
         detectedTimeSignature: autoDetectBpm
-          ? resolved?.timeSignature || pitchResult.detectedTimeSignature
+          ? localAudioFile
+            ? pitchResult.detectedTimeSignature
+            : resolved?.timeSignature || pitchResult.detectedTimeSignature
           : undefined,
+        musicalKey: localAudioFile ? undefined : resolved?.musicalKey,
       });
     } catch (err) {
       setErrorMsg(
@@ -397,28 +416,34 @@ export function SongImportPanel({
 
           <div className="grid grid-cols-3 gap-1.5 text-[10px] font-mono tabular-nums pt-1 border-t border-[#242D3D]/80">
             <div className="p-1.5 rounded bg-[#0B0E14]">
-              <div className="text-[#64748B]">TEMPO / LEN</div>
-              <div className="text-[#F1F5F9] mt-0.5">
+              <div className="text-[#64748B]">TEMPO / KEY</div>
+              <div className="text-[#F1F5F9] mt-0.5 truncate">
                 {resolved.bpm
-                  ? `${resolved.bpm} BPM`
+                  ? `${resolved.bpm} BPM${resolved.musicalKey ? ` · ${resolved.musicalKey.split(' ')[0]}` : ''}`
                   : formatDuration(resolved.durationSec)}
               </div>
             </div>
             <div className="p-1.5 rounded bg-[#0B0E14]">
               <div className="text-[#64748B]">LYRICS</div>
               <div
-                className={`mt-0.5 ${
-                  resolved.lrcLines.length > 0
+                className={`mt-0.5 truncate ${
+                  resolved.lyricsSource === 'Genius'
+                    ? 'text-[#22C55E]'
+                    : resolved.lrcLines.length > 0
                     ? 'text-[#22C55E]'
                     : resolved.plainLyrics
                     ? 'text-[#38BDF8]'
                     : 'text-[#64748B]'
                 }`}
               >
-                {resolved.lrcLines.length > 0
+                {resolved.lyricsSource === 'Genius'
+                  ? resolved.lrcLines.length > 0
+                    ? `Genius + ${resolved.lrcLines.length} LRC`
+                    : 'Genius.com'
+                  : resolved.lrcLines.length > 0
                   ? `${resolved.lrcLines.length} LRC lines`
                   : resolved.plainLyrics
-                  ? 'Plain text'
+                  ? resolved.lyricsSource || 'Plain text'
                   : 'None'}
               </div>
             </div>
@@ -520,7 +545,7 @@ export function SongImportPanel({
             YIN Pitch Tracker Options
           </span>
           <span className="text-[10px] font-mono text-[#64748B]">
-            {ecoMode ? '8kHz Eco' : '11kHz Std'}
+            {ecoMode ? '9.6kHz Eco' : '11kHz Wide'}
           </span>
         </div>
 

@@ -2,6 +2,36 @@ import type { PatchNoteEntry } from '../types/studio';
 
 export const PATCH_NOTES: PatchNoteEntry[] = [
   {
+    version: '1.7.5',
+    date: 'Dec 19, 2026',
+    title: 'Exact BPM & Key Detection, Genius.com Lyrics, Vocal Melody Overhaul & Kevin (Synth V)',
+    summary:
+      'Fixed exact BPM matching across song links and audio tracking, eliminated straight-line short notes on Copy Vocal Pitch, added Genius.com lyrics extraction, overhauled monophonic vocal detection for full mixes, and added Kevin under Synthesizer V.',
+    changes: [
+      'Exact BPM & key resolution: added ReccoBeats audio-features lookup (via Spotify track ID or Deezer ISRC) because Deezer frequently returns bpm: 0, fixed missing BPM on search-query imports, added 1-decimal BPM precision across Song Import, Tempo input, and MIDI imports, and completed all 24 keys in the Key & Scale selector.',
+      'Rebuilt the audio tempo & meter estimator with a 100 Hz dual-band onset flux envelope (kick/low + snare/high), 55–200 BPM harmonic comb autocorrelation, and parabolic peak interpolation to eliminate ±5–9 BPM lag-rounding errors.',
+      'Added Genius.com lyrics extraction with a depth-tracking HTML parser that strips contributor banners and [Verse]/[Chorus] headers, supports direct Genius URLs and search queries (plus optional GENIUS_ACCESS_TOKEN on hosted servers), and falls back cleanly to LRCLIB and lyrics.ovh when Genius blocks datacenter IPs.',
+      'Overhauled Copy Vocal Pitch & YIN monophonic vocal detection: added stereo Mid/Side center-channel vocal enhancement, widened vocal bandpass to 85–2400 Hz (82–1100 Hz vocal range), switched to classic unwindowed YIN with sub-harmonic octave checks and 3-pass adaptive thresholds, and replaced static mean splitting with rolling-median segmentation.',
+      'Fixed straight-line / uniform short note lengths when copying vocal pitch by capping held-note subdivisions, preserving real varied note durations, and cycling full extracted melodic phrases when lyrics exceed the detected note count.',
+      'Added Kevin (Dreamtonics) as a targeted voicebank under Synthesizer V (C3–C5, English ARPAbet, Belt/Clear/Soft/Solid/Mellow modes).',
+      'Fixed stale resolved BPM overriding newly loaded local audio files and added Spotify direct track-ID extraction to recover from Odesli 401 errors.',
+    ],
+  },
+  {
+    version: '1.7.4',
+    date: 'Dec 19, 2026',
+    title: 'Windows Desktop Auto-Updater Apply & Portable .exe Fixes',
+    summary:
+      'Fixed the desktop app closing without applying updates or relaunching after clicking Restart & Apply, and added proper single-file Portable .exe self-update support.',
+    changes: [
+      'Fixed Windows PowerShell updater launch reliability: switched to the full System32 PowerShell path, hidden detached execution with spawn/error checks, and a JSON config file passed via environment variable to eliminate path-quoting issues.',
+      'Added subprocess shutdown detection and retry loops when replacing app.asar (or full zip files) so lingering Chromium/GPU handles or antivirus scans no longer abort the swap.',
+      'Added Unblock-File, WorkingDirectory relaunching, explorer.exe fallback relaunch, post-swap SHA-256 verification, and persistent update logs (apply-update.log / apply-update-result.json) surfaced in the Desktop App panel.',
+      'Added single-file Portable .exe detection and self-update support (VocaStudio-Portable-*.exe via GitHub Releases) instead of trying to patch the ephemeral %TEMP% extraction folder.',
+      'Added an in-app Applying & Restarting state and a confirmation banner showing the version you updated from.',
+    ],
+  },
+  {
     version: '1.7.3',
     date: 'Dec 19, 2026',
     title: 'Native VST3 Plugin Bridge & FL Bridge Renamed to VST3',

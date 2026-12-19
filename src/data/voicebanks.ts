@@ -66,6 +66,22 @@ export const VOICEBANKS_BY_ENGINE: Record<SynthEngine, VoicebankProfile[]> = {
         'Mai thrives on contemporary J-pop phrasing (F3–E5) with clear mora separation, soft scoop-ins (-35c to -65c), and natural Emotional/Soft loudness contour.',
       exportVoiceName: 'Mai',
     },
+    {
+      id: 'sv-kevin',
+      engine: 'synthesizer-v',
+      name: 'Kevin (Dreamtonics)',
+      developer: 'Dreamtonics',
+      language: 'en',
+      minMidi: 48, // C3
+      maxMidi: 72, // C5
+      recommendedBpmMin: 65,
+      recommendedBpmMax: 165,
+      officialModes: ['Belt', 'Clear', 'Soft', 'Solid', 'Mellow'],
+      parameterFocus: 'Vocal Modes (Belt/Clear/Soft/Solid), Strong High Tenor & Pop/Rock Edge',
+      promptGuidance:
+        'Kevin delivers a clear, powerful English masculine tenor-baritone voice across C3–C5 (extending smoothly into high belts). Blend Belt/Solid on chorus peaks, Soft/Clear on verses, and crisp consonant anticipation (-22ms to -38ms).',
+      exportVoiceName: 'Kevin',
+    },
   ],
   openutau: [
     {

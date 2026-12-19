@@ -668,6 +668,16 @@ export const MUSICAL_KEYS = [
   'C Minor',
   'A Major',
   'F# Minor',
+  'E Major',
+  'C# Minor',
+  'B Major',
+  'Ab Minor',
+  'F# Major',
+  'Eb Minor',
+  'C# Major',
+  'Bb Minor',
+  'Ab Major',
+  'F Minor',
 ];
 
 export function buildDefaultLanesForEngine(

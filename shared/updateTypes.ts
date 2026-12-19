@@ -13,6 +13,7 @@ export interface DesktopUpdateManifest {
   releaseNotes: string[];
   patch?: DesktopUpdateAsset;
   fullZip?: DesktopUpdateAsset;
+  portableExe?: DesktopUpdateAsset;
 }
 
 export interface DesktopUpdaterSettings {
@@ -34,7 +35,7 @@ export type DesktopUpdateStatus =
   | 'error';
 
 export type DesktopUpdateSource = 'web' | 'github' | null;
-export type DesktopUpdateMode = 'patch' | 'full' | null;
+export type DesktopUpdateMode = 'patch' | 'full' | 'portable' | null;
 
 export interface DesktopUpdateStateSnapshot {
   installedVersion: string;
@@ -48,6 +49,9 @@ export interface DesktopUpdateStateSnapshot {
   totalBytes: number;
   error: string | null;
   isPortableWritable: boolean;
+  isPortableExecutable: boolean;
+  portableExePath: string | null;
+  lastUpdateLogPath: string | null;
   settings: DesktopUpdaterSettings;
   justUpdatedFromVersion: string | null;
   lastNotice: string | null;
@@ -127,8 +131,16 @@ export function isSafeDownloadUrl(rawUrl: string): boolean {
 export function selectUpdateMode(
   manifest: DesktopUpdateManifest,
   installedVersion: string,
-  installedElectronVersion: string
+  installedElectronVersion: string,
+  options?: { isPortableExecutable?: boolean }
 ): DesktopUpdateMode {
+  if (options?.isPortableExecutable) {
+    if (manifest.portableExe?.url && isValidSha256(manifest.portableExe?.sha256)) {
+      return 'portable';
+    }
+    return null;
+  }
+
   const requiresFullForMin =
     Boolean(manifest.minFullUpdateVersion) &&
     compareSemver(installedVersion, manifest.minFullUpdateVersion || '0.0.0') < 0;

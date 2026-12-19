@@ -11,6 +11,8 @@ export interface ResolvedSongPayload {
   durationSec?: number;
   bpm?: number;
   timeSignature?: '4/4' | '3/4' | '6/8';
+  musicalKey?: string;
+  lyricsSource?: string | null;
   syncedLyrics: string | null;
   plainLyrics: string | null;
   lrcLines: Array<{ startSec: number; endSec: number; text: string }>;
@@ -24,9 +26,11 @@ export interface ResolvedSongPayload {
 }
 
 const REQUEST_TIMEOUT_MS = 8500;
-const MAX_METADATA_BYTES = 1024 * 1024 * 1.5; // 1.5 MB HTML/JSON cap
+const MAX_METADATA_BYTES = 1024 * 1024 * 2; // 2 MB HTML/JSON cap (Genius pages can exceed 1 MB)
 const MAX_AUDIO_PROXY_BYTES = 15 * 1024 * 1024; // 15 MB audio stream cap
-const USER_AGENT = 'VocaStudio/1.7.3 (+https://vocastudio.app)';
+const USER_AGENT = 'VocaStudio/1.7.5 (+https://vocastudio.app)';
+const BROWSER_USER_AGENT =
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36';
 
 const AUDIO_EXTENSIONS = /\.(mp3|wav|ogg|oga|flac|m4a|aac|opus|webm)(\?.*)?$/i;
 const LRC_EXTENSION = /\.lrc(\?.*)?$/i;
@@ -284,13 +288,29 @@ export function detectProvider(url: URL): { id: string; name: string } {
 
 function decodeHtmlEntities(str: string): string {
   return str
-    .replace(/&amp;/g, '&')
-    .replace(/&quot;/g, '"')
-    .replace(/&#39;|&apos;/g, "'")
-    .replace(/&lt;/g, '<')
-    .replace(/&gt;/g, '>')
-    .replace(/&#(\d+);/g, (_m, d) => String.fromCharCode(Number(d)))
-    .trim();
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&amp;/gi, '&')
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;|&apos;|&rsquo;|&lsquo;|&#x27;|&#8217;|&#8216;/gi, "'")
+    .replace(/&ldquo;|&rdquo;|&#8220;|&#8221;/gi, '"')
+    .replace(/&ndash;|&#8211;/gi, '–')
+    .replace(/&mdash;|&#8212;/gi, '—')
+    .replace(/&hellip;|&#8230;/gi, '...')
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/&#x([0-9a-f]+);/gi, (_m, hex) => {
+      const code = Number.parseInt(hex, 16);
+      return Number.isFinite(code) && code > 0 && code <= 0x10ffff
+        ? String.fromCodePoint(code)
+        : '';
+    })
+    .replace(/&#(\d+);/g, (_m, d) => {
+      const code = Number.parseInt(d, 10);
+      return Number.isFinite(code) && code > 0 && code <= 0x10ffff
+        ? String.fromCodePoint(code)
+        : '';
+    })
+    .replace(/\u200b|\u200c|\u200d|\ufeff/g, '');
 }
 
 function estimateLineUnitsServer(text: string): number {
@@ -377,20 +397,371 @@ export function parseLrcLinesServer(
 
 function cleanSongTitleForSearch(rawTitle: string, rawArtist: string): { title: string; artist: string } {
   let title = rawTitle
-    .replace(/\s*[\(\[]\s*(?:official\s*(?:music\s*)?video|official\s*audio|lyric\s*video|lyrics?|mv|hd|4k|audio)\s*[\)\]]/gi, '')
+    .replace(
+      /\s*[\(\[]\s*(?:official\s*(?:music\s*)?video|official\s*audio|lyric\s*video|lyrics?|mv|hd|4k|audio|explicit|clean|single\s*version|album\s*version|radio\s*edit|visualizer|\d{4}\s*remaster(?:ed)?|remaster(?:ed)?(?:\s*\d{4})?)\s*[\)\]]/gi,
+      ''
+    )
     .replace(/\s*\|\s*.*$/, '')
+    .replace(/\s*[-–—]\s*(?:remaster(?:ed)?(?:\s*\d{4})?|\d{4}\s*remaster(?:ed)?)\s*$/i, '')
     .trim();
-  let artist = rawArtist.replace(/\s*-\s*topic$/i, '').trim();
+  let artist = rawArtist
+    .replace(/\s*-\s*topic$/i, '')
+    .replace(/\s*,\s*.*$/, '')
+    .trim();
 
-  if (!artist && title.includes(' - ')) {
-    const [left, ...rest] = title.split(' - ');
-    if (left.trim() && rest.join(' - ').trim()) {
-      artist = left.trim();
-      title = rest.join(' - ').trim();
+  if (!artist) {
+    const sepMatch = title.match(/^(.+?)\s+[-–—]\s+(.+)$/);
+    if (sepMatch && sepMatch[1].trim() && sepMatch[2].trim()) {
+      artist = sepMatch[1].trim();
+      title = sepMatch[2].trim();
     }
   }
 
+  // Strip trailing "feat. ..." for cleaner cross-service lookup matching
+  const strippedTitle = title
+    .replace(/\s*[\(\[]?\s*(?:feat\.?|ft\.?|featuring)\s+[^)\]]+[\)\]]?/gi, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (strippedTitle) title = strippedTitle;
+
   return { title, artist };
+}
+
+function normalizeMatchToken(raw: string): string {
+  return raw
+    .toLowerCase()
+    .normalize('NFKD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[^a-z0-9\u3040-\u30ff\u3400-\u9faf]+/g, ' ')
+    .trim();
+}
+
+function scoreTrackSimilarity(
+  candTitle: string,
+  candArtist: string,
+  targetTitle: string,
+  targetArtist: string
+): number {
+  const ct = normalizeMatchToken(candTitle);
+  const ca = normalizeMatchToken(candArtist);
+  const tt = normalizeMatchToken(targetTitle);
+  const ta = normalizeMatchToken(targetArtist);
+  let score = 0;
+  if (tt && ct === tt) score += 6;
+  else if (tt && ct && (ct.includes(tt) || tt.includes(ct))) score += 3;
+  if (ta && ca === ta) score += 5;
+  else if (ta && ca && (ca.includes(ta) || ta.includes(ca))) score += 2.5;
+  // Slightly penalize remixes/instrumentals unless explicitly requested
+  if (/\b(instrumental|karaoke|tribute|cover|8-bit|lullaby|sped up|slowed)\b/i.test(candTitle) &&
+      !/\b(instrumental|karaoke|tribute|cover|8-bit|lullaby|sped up|slowed)\b/i.test(targetTitle)) {
+    score -= 4;
+  }
+  return score;
+}
+
+/**
+ * Safely extracts plain-text lyrics from Genius HTML pages (`data-lyrics-container="true"`).
+ * Uses a depth-tracking div scanner instead of fragile regexes, strips contributor/translation
+ * banners (`data-exclude-from-selection="true"`), drops `[Verse]`/`[Chorus]` section headers so
+ * VocaStudio does not synthesize them as sung lyrics, and outputs strictly decoded plain text.
+ */
+export function extractGeniusLyricsFromHtml(html: string): string | null {
+  if (!html || !html.includes('data-lyrics-container')) return null;
+
+  const divOpenRe = /<div\b[^>]*data-lyrics-container=(["'])true\1[^>]*>/gi;
+  const tagTokenRe = /<\/?div\b[^>]*>/gi;
+  const blocks: string[] = [];
+
+  let match: RegExpExecArray | null;
+  while ((match = divOpenRe.exec(html)) !== null) {
+    const contentStart = match.index + match[0].length;
+    tagTokenRe.lastIndex = contentStart;
+    let depth = 1;
+    let contentEnd = -1;
+    let tok: RegExpExecArray | null;
+
+    while ((tok = tagTokenRe.exec(html)) !== null) {
+      const isClose = tok[0].startsWith('</');
+      if (isClose) {
+        depth--;
+        if (depth === 0) {
+          contentEnd = tok.index;
+          break;
+        }
+      } else if (!tok[0].endsWith('/>')) {
+        depth++;
+      }
+    }
+
+    if (contentEnd > contentStart) {
+      blocks.push(html.slice(contentStart, contentEnd));
+      divOpenRe.lastIndex = contentEnd + 6;
+    }
+  }
+
+  if (blocks.length === 0) return null;
+
+  const stripExcludedDivs = (fragment: string): string => {
+    let out = fragment;
+    const exclRe = /<div\b[^>]*data-exclude-from-selection=(["'])true\1[^>]*>/i;
+    for (let guard = 0; guard < 24; guard++) {
+      const m = exclRe.exec(out);
+      if (!m) break;
+      const start = m.index;
+      const innerStart = start + m[0].length;
+      const innerTagRe = /<\/?div\b[^>]*>/gi;
+      innerTagRe.lastIndex = innerStart;
+      let depth = 1;
+      let end = out.length;
+      let t: RegExpExecArray | null;
+      while ((t = innerTagRe.exec(out)) !== null) {
+        if (t[0].startsWith('</')) {
+          depth--;
+          if (depth === 0) {
+            end = t.index + t[0].length;
+            break;
+          }
+        } else if (!t[0].endsWith('/>')) {
+          depth++;
+        }
+      }
+      out = out.slice(0, start) + out.slice(end);
+    }
+    return out;
+  };
+
+  const cleanedLines: string[] = [];
+  for (const rawBlock of blocks) {
+    const withoutHeader = stripExcludedDivs(rawBlock)
+      .replace(/<!--[\s\S]*?-->/g, '')
+      .replace(/<script\b[\s\S]*?<\/script>/gi, '')
+      .replace(/<style\b[\s\S]*?<\/style>/gi, '')
+      .replace(/<br\s*\/?>/gi, '\n')
+      .replace(/<\/(p|div|li|h[1-6])>/gi, '\n')
+      .replace(/<[^>]+>/g, '');
+
+    const decoded = decodeHtmlEntities(withoutHeader);
+    for (const line of decoded.split(/\r?\n/)) {
+      const trimmed = line.replace(/\s+/g, ' ').trim();
+      if (!trimmed) continue;
+      // Drop structural headers like [Chorus], [Verse 1: Artist], [Outro]
+      if (/^\[[^\]]{1,80}\]$/.test(trimmed)) continue;
+      // Drop Genius footer/header artifacts if any slipped outside data-exclude-from-selection
+      if (/^\d+\s+contributors?$/i.test(trimmed)) continue;
+      if (/^(?:read more|you might also like|embed|translations)$/i.test(trimmed)) continue;
+      if (/lyrics$/i.test(trimmed) && trimmed.length <= 60 && cleanedLines.length === 0) continue;
+      cleanedLines.push(trimmed);
+    }
+  }
+
+  const joined = cleanedLines.join('\n').trim();
+  return joined.length >= 16 ? joined : null;
+}
+
+function parseGeniusPageTitleArtist(rawTitle: string): { title: string; artist: string } {
+  const cleaned = rawTitle
+    .replace(/\s*\|\s*Genius\s*(?:Lyrics)?\s*$/i, '')
+    .replace(/\s+Lyrics\s*$/i, '')
+    .trim();
+  const split = cleaned.match(/^(.+?)\s+[–—-]\s+(.+)$/);
+  if (split) {
+    return cleanSongTitleForSearch(split[2].trim(), split[1].trim());
+  }
+  return cleanSongTitleForSearch(cleaned, '');
+}
+
+function isAllowedGeniusSongUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl);
+    return (
+      parsed.protocol === 'https:' &&
+      (parsed.hostname === 'genius.com' || parsed.hostname === 'www.genius.com') &&
+      parsed.pathname.toLowerCase().endsWith('-lyrics')
+    );
+  } catch {
+    return false;
+  }
+}
+
+async function fetchGeniusPage(url: string): Promise<{
+  lyrics: string | null;
+  title: string;
+  artist: string;
+  status: number;
+  blocked: boolean;
+}> {
+  const res = await safeFetchText(
+    url,
+    {
+      'User-Agent': BROWSER_USER_AGENT,
+      Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+      'Accept-Language': 'en-US,en;q=0.9',
+      Referer: 'https://genius.com/',
+    },
+    MAX_METADATA_BYTES
+  );
+  const blocked =
+    res.status === 403 ||
+    res.status === 429 ||
+    /just a moment\.\.\.|cf-browser-verification|challenge-platform/i.test(res.text);
+  if (!res.ok || blocked) {
+    return { lyrics: null, title: '', artist: '', status: res.status, blocked };
+  }
+  const lyrics = extractGeniusLyricsFromHtml(res.text);
+  const meta = extractMetaFromHtml(res.text);
+  const titleTagMatch = res.text.match(/<title[^>]*>([^<]+)<\/title>/i);
+  const parsedFromTitle = titleTagMatch
+    ? parseGeniusPageTitleArtist(decodeHtmlEntities(titleTagMatch[1]))
+    : { title: '', artist: '' };
+  return {
+    lyrics,
+    title: parsedFromTitle.title || meta.title,
+    artist: parsedFromTitle.artist || meta.artist,
+    status: res.status,
+    blocked: false,
+  };
+}
+
+async function searchAndFetchGeniusLyrics(
+  title: string,
+  artist: string
+): Promise<{
+  lyrics: string | null;
+  url?: string;
+  title?: string;
+  artist?: string;
+  blocked?: boolean;
+}> {
+  const query = [artist, title].filter(Boolean).join(' ').trim();
+  if (!query) return { lyrics: null };
+
+  const candidates: Array<{ url: string; title: string; artist: string; score: number }> = [];
+  let wasBlocked = false;
+
+  // 1. Optional official Genius API when configured on a server via env var
+  const geniusToken = (process.env.GENIUS_ACCESS_TOKEN || '').trim();
+  if (geniusToken) {
+    try {
+      const apiRes = await safeFetchText(
+        `https://api.genius.com/search?q=${encodeURIComponent(query)}`,
+        {
+          Authorization: `Bearer ${geniusToken}`,
+          Accept: 'application/json',
+        }
+      );
+      if (apiRes.ok) {
+        const data = JSON.parse(apiRes.text);
+        const hits = Array.isArray(data?.response?.hits) ? data.response.hits : [];
+        for (const h of hits) {
+          const r = h?.result;
+          if (!r || h?.type !== 'song' || typeof r.url !== 'string') continue;
+          if (!isAllowedGeniusSongUrl(r.url)) continue;
+          candidates.push({
+            url: r.url,
+            title: String(r.title || ''),
+            artist: String(r.primary_artist?.name || ''),
+            score: scoreTrackSimilarity(
+              String(r.title || ''),
+              String(r.primary_artist?.name || ''),
+              title,
+              artist
+            ),
+          });
+        }
+      }
+    } catch {
+      // Fall through to unauthenticated web search endpoint
+    }
+  }
+
+  // 2. Public Genius web search endpoint (works directly on residential IPs / Desktop app)
+  if (candidates.length === 0) {
+    try {
+      const searchRes = await safeFetchText(
+        `https://genius.com/api/search/multi?per_page=5&q=${encodeURIComponent(query)}`,
+        {
+          'User-Agent': BROWSER_USER_AGENT,
+          Accept: 'application/json, text/plain, */*',
+          'Accept-Language': 'en-US,en;q=0.9',
+          Referer: 'https://genius.com/',
+        }
+      );
+      if (
+        searchRes.status === 403 ||
+        searchRes.status === 429 ||
+        /cf-browser-verification|challenge-platform/i.test(searchRes.text)
+      ) {
+        wasBlocked = true;
+      } else if (searchRes.ok) {
+        const data = JSON.parse(searchRes.text);
+        const sections = Array.isArray(data?.response?.sections)
+          ? data.response.sections
+          : [];
+        for (const sec of sections) {
+          if (sec?.type !== 'song' && sec?.type !== 'top_hit') continue;
+          const hits = Array.isArray(sec?.hits) ? sec.hits : [];
+          for (const h of hits) {
+            const r = h?.result;
+            if (!r || (h?.type && h.type !== 'song') || typeof r.url !== 'string') continue;
+            if (!isAllowedGeniusSongUrl(r.url)) continue;
+            candidates.push({
+              url: r.url,
+              title: String(r.title || ''),
+              artist: String(r.primary_artist?.name || ''),
+              score: scoreTrackSimilarity(
+                String(r.title || ''),
+                String(r.primary_artist?.name || ''),
+                title,
+                artist
+              ),
+            });
+          }
+        }
+      }
+    } catch {
+      // Fall through to slug fallback
+    }
+  }
+
+  candidates.sort((a, b) => b.score - a.score);
+  const top = candidates.find((c) => c.score >= 3) || candidates[0];
+  if (top) {
+    try {
+      const page = await fetchGeniusPage(top.url);
+      if (page.blocked) wasBlocked = true;
+      if (page.lyrics) {
+        return {
+          lyrics: page.lyrics,
+          url: top.url,
+          title: top.title || page.title,
+          artist: top.artist || page.artist,
+        };
+      }
+    } catch {
+      // Continue cleanly to fallback
+    }
+  }
+
+  return { lyrics: null, blocked: wasBlocked };
+}
+
+async function queryLyricsOvh(title: string, artist: string): Promise<string | null> {
+  if (!title || !artist) return null;
+  try {
+    const res = await safeFetchText(
+      `https://api.lyrics.ovh/v1/${encodeURIComponent(artist)}/${encodeURIComponent(title)}`
+    );
+    if (res.ok && res.text) {
+      const data = JSON.parse(res.text);
+      const raw = typeof data?.lyrics === 'string' ? data.lyrics.trim() : '';
+      if (raw.length >= 16) {
+        return raw.replace(/\r\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim();
+      }
+    }
+  } catch {
+    // Fallback exhausted
+  }
+  return null;
 }
 
 function extractMetaFromHtml(html: string): {
@@ -574,23 +945,91 @@ async function queryLrclib(
   return { syncedLyrics: null, plainLyrics: null };
 }
 
+const SPOTIFY_PITCH_CLASS_NAMES = [
+  'C',
+  'C#',
+  'D',
+  'Eb',
+  'E',
+  'F',
+  'F#',
+  'G',
+  'Ab',
+  'A',
+  'Bb',
+  'B',
+];
+
+function sanitizeExactBpm(raw: unknown): number | undefined {
+  const n = typeof raw === 'number' ? raw : Number.NaN;
+  if (!Number.isFinite(n) || n < 45 || n > 240) return undefined;
+  const rounded1 = Math.round(n * 10) / 10;
+  return Math.abs(rounded1 - Math.round(rounded1)) < 0.06
+    ? Math.round(rounded1)
+    : rounded1;
+}
+
+async function lookupReccoBeatsFeatures(
+  spotifyIdOrIsrc: string | undefined
+): Promise<{ bpm?: number; musicalKey?: string }> {
+  const cleaned = (spotifyIdOrIsrc || '').trim();
+  if (!cleaned || !/^[A-Za-z0-9]{10,24}$/.test(cleaned)) {
+    return {};
+  }
+  try {
+    const res = await safeFetchText(
+      `https://api.reccobeats.com/v1/audio-features?ids=${encodeURIComponent(cleaned)}`
+    );
+    if (res.ok && res.text) {
+      const data = JSON.parse(res.text);
+      const item = Array.isArray(data?.content) ? data.content[0] : null;
+      if (item) {
+        const bpm = sanitizeExactBpm(item.tempo);
+        let musicalKey: string | undefined;
+        if (
+          typeof item.key === 'number' &&
+          item.key >= 0 &&
+          item.key <= 11 &&
+          (item.mode === 0 || item.mode === 1)
+        ) {
+          const root = SPOTIFY_PITCH_CLASS_NAMES[item.key];
+          musicalKey = `${root} ${item.mode === 1 ? 'Major' : 'Minor'}`;
+        }
+        return { bpm, musicalKey };
+      }
+    }
+  } catch {
+    // ReccoBeats enrichment is optional
+  }
+  return {};
+}
+
 async function lookupCatalogPreview(
   title: string,
   artist: string,
   deezerId?: string,
-  itunesId?: string
+  itunesId?: string,
+  spotifyId?: string
 ): Promise<{
   previewUrl: string | null;
   durationSec?: number;
   bpm?: number;
+  musicalKey?: string;
+  isrc?: string;
   album?: string;
   foundTitle?: string;
   foundArtist?: string;
 }> {
-  const sanitizeBpm = (raw: unknown): number | undefined => {
-    const n = typeof raw === 'number' ? Math.round(raw) : Number.NaN;
-    return Number.isFinite(n) && n >= 45 && n <= 240 ? n : undefined;
-  };
+  let result: {
+    previewUrl: string | null;
+    durationSec?: number;
+    bpm?: number;
+    musicalKey?: string;
+    isrc?: string;
+    album?: string;
+    foundTitle?: string;
+    foundArtist?: string;
+  } = { previewUrl: null };
 
   if (deezerId) {
     try {
@@ -598,10 +1037,11 @@ async function lookupCatalogPreview(
       if (res.ok) {
         const d = JSON.parse(res.text);
         if (d && !d.error) {
-          return {
+          result = {
             previewUrl: d.preview || null,
             durationSec: typeof d.duration === 'number' ? d.duration : undefined,
-            bpm: sanitizeBpm(d.bpm),
+            bpm: sanitizeExactBpm(d.bpm),
+            isrc: typeof d.isrc === 'string' ? d.isrc : undefined,
             album: d.album?.title || undefined,
             foundTitle: d.title || undefined,
             foundArtist: d.artist?.name || undefined,
@@ -613,19 +1053,20 @@ async function lookupCatalogPreview(
     }
   }
 
-  if (itunesId) {
+  if (!result.previewUrl && itunesId) {
     try {
       const res = await safeFetchText(`https://itunes.apple.com/lookup?id=${encodeURIComponent(itunesId)}&entity=song`);
       if (res.ok) {
         const data = JSON.parse(res.text);
         const track = Array.isArray(data.results) ? data.results.find((r: any) => r.previewUrl || r.trackName) : null;
         if (track) {
-          return {
+          result = {
+            ...result,
             previewUrl: track.previewUrl || null,
-            durationSec: typeof track.trackTimeMillis === 'number' ? Math.round(track.trackTimeMillis / 1000) : undefined,
-            album: track.collectionName || undefined,
-            foundTitle: track.trackName || undefined,
-            foundArtist: track.artistName || undefined,
+            durationSec: typeof track.trackTimeMillis === 'number' ? Math.round(track.trackTimeMillis / 1000) : result.durationSec,
+            album: track.collectionName || result.album,
+            foundTitle: track.trackName || result.foundTitle,
+            foundArtist: track.artistName || result.foundArtist,
           };
         }
       }
@@ -634,59 +1075,98 @@ async function lookupCatalogPreview(
     }
   }
 
-  if (title) {
-    try {
-      const q = artist ? `track:"${title}" artist:"${artist}"` : title;
-      const res = await safeFetchText(`https://api.deezer.com/search?q=${encodeURIComponent(q)}&limit=5`);
-      if (res.ok) {
-        const data = JSON.parse(res.text);
-        const item = Array.isArray(data?.data) ? data.data.find((t: any) => Boolean(t.preview)) : null;
-        if (item) {
-          let bpm: number | undefined;
-          if (item.id) {
-            try {
-              const detailRes = await safeFetchText(
-                `https://api.deezer.com/track/${encodeURIComponent(String(item.id))}`
-              );
-              if (detailRes.ok) {
-                const detail = JSON.parse(detailRes.text);
-                bpm = sanitizeBpm(detail?.bpm);
+  if ((!result.previewUrl || !result.isrc) && title) {
+    const queries = artist
+      ? [`track:"${title}" artist:"${artist}"`, `${artist} ${title}`]
+      : [title];
+    for (const q of queries) {
+      try {
+        const res = await safeFetchText(`https://api.deezer.com/search?q=${encodeURIComponent(q)}&limit=6`);
+        if (res.ok) {
+          const data = JSON.parse(res.text);
+          const list = Array.isArray(data?.data) ? data.data : [];
+          if (list.length > 0) {
+            const ranked = [...list]
+              .map((t: any) => ({
+                t,
+                score:
+                  scoreTrackSimilarity(
+                    String(t.title || ''),
+                    String(t.artist?.name || ''),
+                    title,
+                    artist
+                  ) + (t.preview ? 1 : 0),
+              }))
+              .sort((a, b) => b.score - a.score);
+            const item = ranked[0]?.t;
+            if (item && (ranked[0].score >= 2 || !artist)) {
+              let bpm = result.bpm;
+              let isrc = result.isrc;
+              if (item.id) {
+                try {
+                  const detailRes = await safeFetchText(
+                    `https://api.deezer.com/track/${encodeURIComponent(String(item.id))}`
+                  );
+                  if (detailRes.ok) {
+                    const detail = JSON.parse(detailRes.text);
+                    bpm = bpm ?? sanitizeExactBpm(detail?.bpm);
+                    isrc = isrc || (typeof detail?.isrc === 'string' ? detail.isrc : undefined);
+                  }
+                } catch {
+                  // Optional detail enrichment
+                }
               }
-            } catch {
-              // BPM is optional enrichment
+              result = {
+                previewUrl: result.previewUrl || item.preview || null,
+                durationSec:
+                  result.durationSec ?? (typeof item.duration === 'number' ? item.duration : undefined),
+                bpm,
+                isrc,
+                album: result.album || item.album?.title || undefined,
+                foundTitle: result.foundTitle || item.title || undefined,
+                foundArtist: result.foundArtist || item.artist?.name || undefined,
+              };
+              break;
             }
           }
-          return {
-            previewUrl: item.preview || null,
-            durationSec: typeof item.duration === 'number' ? item.duration : undefined,
-            bpm,
-            album: item.album?.title || undefined,
-            foundTitle: item.title || undefined,
-            foundArtist: item.artist?.name || undefined,
-          };
         }
+      } catch {
+        // Try next query
       }
-    } catch {
-      // Fall through
     }
   }
 
-  if (title) {
+  if (!result.previewUrl && title) {
     try {
       const term = [artist, title].filter(Boolean).join(' ');
       const res = await safeFetchText(
-        `https://itunes.apple.com/search?term=${encodeURIComponent(term)}&media=music&entity=song&limit=3`
+        `https://itunes.apple.com/search?term=${encodeURIComponent(term)}&media=music&entity=song&limit=5`
       );
       if (res.ok) {
         const data = JSON.parse(res.text);
-        const item = Array.isArray(data?.results) ? data.results.find((t: any) => Boolean(t.previewUrl)) : null;
-        if (item) {
-          return {
+        const list = Array.isArray(data?.results) ? data.results.filter((t: any) => Boolean(t.previewUrl)) : [];
+        if (list.length > 0) {
+          const ranked = [...list]
+            .map((t: any) => ({
+              t,
+              score: scoreTrackSimilarity(
+                String(t.trackName || ''),
+                String(t.artistName || ''),
+                title,
+                artist
+              ),
+            }))
+            .sort((a, b) => b.score - a.score);
+          const item = ranked[0].t;
+          result = {
+            ...result,
             previewUrl: item.previewUrl || null,
-            durationSec: typeof item.trackTimeMillis === 'number' ? Math.round(item.trackTimeMillis / 1000) : undefined,
-            album: item.collectionName || undefined,
-            foundTitle: item.trackName || undefined,
-            foundArtist: item.artistName || undefined,
+            durationSec:
+              result.durationSec ??
+              (typeof item.trackTimeMillis === 'number' ? Math.round(item.trackTimeMillis / 1000) : undefined),
+            album: result.album || item.collectionName || undefined,
+            foundTitle: result.foundTitle || item.trackName || undefined,
+            foundArtist: result.foundArtist || item.artistName || undefined,
           };
         }
       }
@@ -695,7 +1175,16 @@ async function lookupCatalogPreview(
     }
   }
 
-  return { previewUrl: null };
+  // Enrich exact studio BPM and key via ReccoBeats (accepts Spotify Track ID or ISRC)
+  // because Deezer frequently returns bpm: 0 on commercial releases.
+  const audioFeaturesId = spotifyId || result.isrc;
+  if (audioFeaturesId) {
+    const features = await lookupReccoBeatsFeatures(audioFeaturesId);
+    if (features.bpm) result.bpm = features.bpm;
+    if (features.musicalKey) result.musicalKey = features.musicalKey;
+  }
+
+  return result;
 }
 
 export async function resolveSongLinkOrQuery(params: {
@@ -734,22 +1223,71 @@ export async function resolveSongLinkOrQuery(params: {
     const preview = await lookupCatalogPreview(title, artist);
     const resolvedTitle = preview.foundTitle || title;
     const resolvedArtist = preview.foundArtist || artist;
-    const lrc = await queryLrclib(resolvedTitle, resolvedArtist, preview.durationSec);
-    const finalTitle = lrc.title || resolvedTitle;
-    const finalArtist = lrc.artist || resolvedArtist;
+
+    const [genius, lrc] = await Promise.all([
+      searchAndFetchGeniusLyrics(resolvedTitle, resolvedArtist),
+      queryLrclib(resolvedTitle, resolvedArtist, preview.durationSec),
+    ]);
+
+    let finalPlainLyrics = genius.lyrics || lrc.plainLyrics || null;
+    let lyricsSource: string | null = genius.lyrics
+      ? 'Genius'
+      : lrc.syncedLyrics || lrc.plainLyrics
+      ? 'LRCLIB'
+      : null;
+
+    if (!finalPlainLyrics && !lrc.syncedLyrics) {
+      const ovh = await queryLyricsOvh(resolvedTitle, resolvedArtist);
+      if (ovh) {
+        finalPlainLyrics = ovh;
+        lyricsSource = 'lyrics.ovh';
+      }
+    }
+
+    const finalTitle = lrc.title || genius.title || resolvedTitle;
+    const finalArtist = lrc.artist || genius.artist || resolvedArtist;
     const durationSec = lrc.durationSec || preview.durationSec;
     const previewUrl = preview.previewUrl;
+    const matchedPlatforms = [
+      ...(genius.lyrics ? ['Genius'] : []),
+      ...(lrc.syncedLyrics || lrc.plainLyrics ? ['LRCLIB'] : []),
+      ...(lyricsSource === 'lyrics.ovh' ? ['lyrics.ovh'] : []),
+      ...(previewUrl ? ['Preview Stream'] : []),
+      ...(preview.bpm ? ['Exact BPM'] : []),
+    ];
+
+    const noticeParts: string[] = [];
+    if (genius.lyrics) {
+      noticeParts.push('Lyrics extracted from Genius.com.');
+    } else if (genius.blocked && finalPlainLyrics) {
+      noticeParts.push(
+        `Genius.com blocked this cloud IP; loaded lyrics from ${lyricsSource || 'fallback'}. (The desktop app fetches Genius.com directly from your PC.)`
+      );
+    } else if (finalPlainLyrics) {
+      noticeParts.push(`Lyrics matched via ${lyricsSource || 'LRCLIB'}.`);
+    }
+    if (preview.bpm) {
+      noticeParts.push(`Exact tempo: ${preview.bpm} BPM${preview.musicalKey ? ` · ${preview.musicalKey}` : ''}.`);
+    }
+    if (previewUrl) {
+      noticeParts.push('30s preview ready for pitch tracking (or load a full local audio file below).');
+    } else {
+      noticeParts.push('Load a local audio file below to copy full-song vocal pitch.');
+    }
 
     return {
       input: rawQuery || `${artist} - ${title}`.trim(),
-      providerId: 'lrclib',
-      providerName: 'Catalog Search + LRCLIB',
+      providerId: genius.lyrics ? 'genius' : 'lrclib',
+      providerName: genius.lyrics ? 'Genius + Catalog' : 'Catalog Search + LRCLIB',
       title: finalTitle || 'Unknown Track',
       artist: finalArtist || '',
       album: lrc.album || preview.album,
       durationSec,
+      bpm: preview.bpm,
+      musicalKey: preview.musicalKey,
+      lyricsSource,
       syncedLyrics: lrc.syncedLyrics,
-      plainLyrics: lrc.plainLyrics,
+      plainLyrics: finalPlainLyrics,
       lrcLines: parseLrcLinesServer(lrc.syncedLyrics, durationSec),
       directAudioUrl: null,
       previewAudioUrl: previewUrl,
@@ -757,11 +1295,9 @@ export async function resolveSongLinkOrQuery(params: {
         ? `/api/song-link/audio-proxy?url=${encodeURIComponent(previewUrl)}`
         : null,
       pitchSourceKind: previewUrl ? 'catalog-preview' : 'none',
-      matchedPlatforms: ['LRCLIB', ...(previewUrl ? ['Preview Stream'] : [])],
+      matchedPlatforms: matchedPlatforms.length > 0 ? matchedPlatforms : ['Catalog'],
       instrumental: Boolean(lrc.instrumental),
-      notice: previewUrl
-        ? 'Matched 30s official catalog preview for YIN vocal pitch tracking; drop a local audio stem anytime for full-song tracking.'
-        : 'Lyrics matched via LRCLIB. Drop a local audio file below to copy vocal pitch from audio.',
+      notice: noticeParts.join(' '),
     };
   }
 
@@ -831,8 +1367,15 @@ export async function resolveSongLinkOrQuery(params: {
   let durationSec: number | undefined;
   let deezerId: string | undefined;
   let itunesId: string | undefined;
+  let spotifyId: string | undefined;
+  let directGeniusLyrics: string | null = null;
+  let geniusWasBlocked = false;
   const matchedPlatforms = new Set<string>([provider.name]);
 
+  if (provider.id === 'spotify') {
+    const spMatch = parsedUrl.pathname.match(/\/track\/([A-Za-z0-9]{15,28})/);
+    if (spMatch) spotifyId = spMatch[1];
+  }
   if (provider.id === 'deezer') {
     const idMatch = parsedUrl.pathname.match(/\/track\/(\d+)/);
     if (idMatch) deezerId = idMatch[1];
@@ -841,6 +1384,23 @@ export async function resolveSongLinkOrQuery(params: {
     const trackParam = parsedUrl.searchParams.get('i');
     const pathId = parsedUrl.pathname.match(/\/(\d+)(?:$|\?)/)?.[1];
     itunesId = trackParam || pathId || undefined;
+  }
+  if (provider.id === 'genius') {
+    try {
+      const gPage = await fetchGeniusPage(parsedUrl.toString());
+      if (gPage.blocked) geniusWasBlocked = true;
+      if (gPage.lyrics) directGeniusLyrics = gPage.lyrics;
+      if (!title && gPage.title) title = gPage.title;
+      if (!artist && gPage.artist) artist = gPage.artist;
+    } catch {
+      // Fallback to slug metadata
+    }
+    if (!title) {
+      const slug = decodeURIComponent(parsedUrl.pathname.replace(/^\/+|-lyrics\/?$/gi, ''))
+        .replace(/-/g, ' ')
+        .trim();
+      if (slug) title = slug;
+    }
   }
   if (provider.id === 'archive') {
     const idMatch = parsedUrl.pathname.match(/\/details\/([^/]+)/);
@@ -954,10 +1514,23 @@ export async function resolveSongLinkOrQuery(params: {
   title = cleanedFinal.title;
   artist = cleanedFinal.artist;
 
-  const [catalogPreview, lrc] = await Promise.all([
-    lookupCatalogPreview(title, artist, deezerId, itunesId),
+  const [catalogPreview, lrc, searchedGenius] = await Promise.all([
+    lookupCatalogPreview(title, artist, deezerId, itunesId, spotifyId),
     queryLrclib(title, artist, durationSec),
+    directGeniusLyrics
+      ? Promise.resolve({ lyrics: directGeniusLyrics, blocked: false })
+      : searchAndFetchGeniusLyrics(title, artist),
   ]);
+
+  if (searchedGenius.blocked) geniusWasBlocked = true;
+
+  let finalPlainLyrics = directGeniusLyrics || searchedGenius.lyrics || lrc.plainLyrics || null;
+  let lyricsSource: string | null =
+    directGeniusLyrics || searchedGenius.lyrics
+      ? 'Genius'
+      : lrc.syncedLyrics || lrc.plainLyrics
+      ? 'LRCLIB'
+      : null;
 
   const finalTitle = lrc.title || catalogPreview.foundTitle || title || 'Resolved Track';
   const finalArtist = lrc.artist || catalogPreview.foundArtist || artist || '';
@@ -965,17 +1538,43 @@ export async function resolveSongLinkOrQuery(params: {
   const previewUrl = catalogPreview.previewUrl;
   const chosenAudio = directAudioUrl || previewUrl;
 
+  if (!finalPlainLyrics && !lrc.syncedLyrics && finalTitle) {
+    const ovh = await queryLyricsOvh(finalTitle, finalArtist);
+    if (ovh) {
+      finalPlainLyrics = ovh;
+      lyricsSource = 'lyrics.ovh';
+    }
+  }
+
+  if (directGeniusLyrics || searchedGenius.lyrics) {
+    matchedPlatforms.add('Genius');
+  }
   if (lrc.syncedLyrics || lrc.plainLyrics) {
     matchedPlatforms.add('LRCLIB');
   }
+  if (catalogPreview.bpm) {
+    matchedPlatforms.add('Exact BPM');
+  }
 
-  let notice: string | undefined;
+  const noticeParts: string[] = [];
+  if (directGeniusLyrics || searchedGenius.lyrics) {
+    noticeParts.push('Lyrics extracted from Genius.com.');
+  } else if (geniusWasBlocked && finalPlainLyrics) {
+    noticeParts.push(
+      `Genius.com blocked this cloud IP; loaded lyrics from ${lyricsSource || 'fallback'}. (The desktop app fetches Genius.com directly from your PC.)`
+    );
+  }
+  if (catalogPreview.bpm) {
+    noticeParts.push(
+      `Exact tempo: ${catalogPreview.bpm} BPM${catalogPreview.musicalKey ? ` · ${catalogPreview.musicalKey}` : ''}.`
+    );
+  }
   if (directAudioUrl) {
-    notice = `${provider.name} exposes a direct open audio stream for full-track YIN vocal pitch tracking.`;
+    noticeParts.push(`${provider.name} exposes a direct open audio stream for full-track vocal pitch tracking.`);
   } else if (previewUrl) {
-    notice = `${provider.name} restricts raw full-track downloads; resolved official 30s catalog preview for YIN vocal pitch tracking (or load a local audio stem below).`;
+    noticeParts.push(`${provider.name} restricts raw full-track downloads; resolved official 30s preview for pitch tracking (or load a local audio file below).`);
   } else {
-    notice = `${provider.name} restricts raw audio streams; lyrics are ready and you can load any local vocal/song audio file below to copy pitch.`;
+    noticeParts.push(`${provider.name} restricts raw audio streams; load any local vocal/song audio file below to copy pitch.`);
   }
 
   return {
@@ -987,8 +1586,10 @@ export async function resolveSongLinkOrQuery(params: {
     album: lrc.album || catalogPreview.album || album,
     durationSec: finalDuration,
     bpm: catalogPreview.bpm,
+    musicalKey: catalogPreview.musicalKey,
+    lyricsSource,
     syncedLyrics: lrc.syncedLyrics,
-    plainLyrics: lrc.plainLyrics,
+    plainLyrics: finalPlainLyrics,
     lrcLines: parseLrcLinesServer(lrc.syncedLyrics, finalDuration),
     directAudioUrl,
     previewAudioUrl: previewUrl,
@@ -1002,6 +1603,6 @@ export async function resolveSongLinkOrQuery(params: {
       : 'none',
     matchedPlatforms: Array.from(matchedPlatforms),
     instrumental: Boolean(lrc.instrumental),
-    notice,
+    notice: noticeParts.join(' '),
   };
 }

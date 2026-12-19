@@ -369,7 +369,7 @@ export function placeVocalArrangement(options: PlacementOptions): {
         Math.max(0, item.startBeat - leadShift - extraCompactShift).toFixed(3)
       );
       const durationBeats = Number(
-        Math.min(4.0, Math.max(0.14, item.durationBeats)).toFixed(3)
+        Math.min(6.0, Math.max(0.125, item.durationBeats)).toFixed(3)
       );
       prevEnd = startBeat + durationBeats;
       return {
@@ -384,50 +384,79 @@ export function placeVocalArrangement(options: PlacementOptions): {
   if (useExtractedPitch && extractedPitchNotes) {
     const pitchStream = normalizeStreamTiming(extractedPitchNotes);
 
-    // Build exact 1:1 slots (repeating/subdividing longest held YIN segments if lyrics exceed pitch notes)
+    // Map lyrics onto the extracted melody without collapsing notes into a flat straight line:
+    // 1) If lyrics <= detected notes, take the real notes 1:1 with exact varied pitches & lengths.
+    // 2) If lyrics > detected notes, tile full extracted melodic phrases and subdivide ONLY
+    //    genuinely sustained notes (max 3 slices, each >= 0.25 beats).
     const slots: ExtractedPitchNote[] = [];
     if (tokens.length <= pitchStream.length) {
       for (let i = 0; i < tokens.length; i++) {
         slots.push(pitchStream[i]);
       }
     } else {
-      const extraNeeded = tokens.length - pitchStream.length;
-      const splitCounts = new Array<number>(pitchStream.length).fill(1);
-      for (let k = 0; k < extraNeeded; k++) {
-        let bestIdx = 0;
-        let bestScore = -1;
-        for (let g = 0; g < pitchStream.length; g++) {
-          const score = pitchStream[g].durationBeats / splitCounts[g];
-          if (score > bestScore) {
-            bestScore = score;
-            bestIdx = g;
+      const expandSinglePass = (
+        pass: ExtractedPitchNote[],
+        needed: number,
+        startOffsetBeat: number
+      ): ExtractedPitchNote[] => {
+        const splitCounts = new Array<number>(pass.length).fill(1);
+        let totalSlots = pass.length;
+        while (totalSlots < needed) {
+          let bestIdx = -1;
+          let bestScore = -1;
+          for (let g = 0; g < pass.length; g++) {
+            const nextCount = splitCounts[g] + 1;
+            const nextDur = pass[g].durationBeats / nextCount;
+            if (nextCount > 3 || nextDur < 0.25) continue;
+            const score = pass[g].durationBeats / splitCounts[g];
+            if (score > bestScore) {
+              bestScore = score;
+              bestIdx = g;
+            }
+          }
+          if (bestIdx === -1) break;
+          splitCounts[bestIdx]++;
+          totalSlots++;
+        }
+
+        const out: ExtractedPitchNote[] = [];
+        for (let g = 0; g < pass.length && out.length < needed; g++) {
+          const count = splitCounts[g];
+          const subDur = pass[g].durationBeats / count;
+          for (let s = 0; s < count && out.length < needed; s++) {
+            out.push({
+              ...pass[g],
+              startBeat: startOffsetBeat + pass[g].startBeat + s * subDur,
+              durationBeats: subDur,
+              pitchPoints:
+                count === 1
+                  ? pass[g].pitchPoints
+                  : [
+                      { offsetRatio: 0, cents: s === 0 ? -12 : 0 },
+                      { offsetRatio: 0.35, cents: 0 },
+                      { offsetRatio: 1, cents: 0 },
+                    ],
+              vibrato:
+                s === count - 1
+                  ? pass[g].vibrato
+                  : { ...pass[g].vibrato, depthCents: 0 },
+            });
           }
         }
-        splitCounts[bestIdx]++;
-      }
-      for (let g = 0; g < pitchStream.length; g++) {
-        const count = splitCounts[g];
-        const subDur = pitchStream[g].durationBeats / count;
-        for (let s = 0; s < count; s++) {
-          slots.push({
-            ...pitchStream[g],
-            startBeat: pitchStream[g].startBeat + s * subDur,
-            durationBeats: subDur,
-            // Avoid copying the entire held-note pitch bend onto every subdivided syllable
-            pitchPoints:
-              count === 1
-                ? pitchStream[g].pitchPoints
-                : [
-                    { offsetRatio: 0, cents: s === 0 ? -12 : 0 },
-                    { offsetRatio: 0.35, cents: 0 },
-                    { offsetRatio: 1, cents: 0 },
-                  ],
-            vibrato:
-              s === count - 1
-                ? pitchStream[g].vibrato
-                : { ...pitchStream[g].vibrato, depthCents: 0 },
-          });
-        }
+        return out;
+      };
+
+      let cycleStart = 0;
+      const phraseLen = Math.max(
+        1,
+        pitchStream[pitchStream.length - 1].startBeat +
+          pitchStream[pitchStream.length - 1].durationBeats
+      );
+      while (slots.length < tokens.length) {
+        const remaining = tokens.length - slots.length;
+        const expanded = expandSinglePass(pitchStream, remaining, cycleStart);
+        slots.push(...expanded);
+        cycleStart += phraseLen + 0.5;
       }
     }
 
@@ -439,7 +468,7 @@ export function placeVocalArrangement(options: PlacementOptions): {
       let startBeat = Math.max(0, slot.startBeat);
       if (prev && !prev.isBreath && prev.startBeat + prev.durationBeats > startBeat) {
         const maxPrevDur = startBeat - prev.startBeat;
-        if (maxPrevDur >= 0.14) {
+        if (maxPrevDur >= 0.125) {
           prev.durationBeats = Number(maxPrevDur.toFixed(3));
         } else {
           startBeat = Number((prev.startBeat + prev.durationBeats).toFixed(3));
@@ -470,7 +499,11 @@ export function placeVocalArrangement(options: PlacementOptions): {
       const safePitch = preserveExtractedPitches
         ? Math.max(40, Math.min(88, Math.round(slot.midiPitch)))
         : foldPitchToRange(slot.midiPitch, vb.minMidi, vb.maxMidi);
-      const dur = clampDurForVoicebank(slot.durationBeats);
+      const copyMinDur = Math.max(0.125, spec.minNoteBeats * 0.72);
+      const rawClamped = Math.max(copyMinDur, slot.durationBeats);
+      const dur = Number(
+        (spec.maxNoteBeats ? Math.min(spec.maxNoteBeats, rawClamped) : rawClamped).toFixed(3)
+      );
       const cleanPitchPoints: PitchPoint[] =
         slot.pitchPoints && slot.pitchPoints.length >= 2
           ? slot.pitchPoints.map((pt) => ({

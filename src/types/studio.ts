@@ -195,6 +195,8 @@ export interface SongResolveResult {
   durationSec?: number;
   bpm?: number;
   timeSignature?: TimeSignature;
+  musicalKey?: string;
+  lyricsSource?: string | null;
   syncedLyrics?: string | null;
   plainLyrics?: string | null;
   lrcLines: LrcTimedLine[];

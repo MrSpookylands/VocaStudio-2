@@ -146,7 +146,12 @@ export function parseStandardMidiFile(
           const b2 = reader.readUint8();
           const mpqn = (b0 << 16) | (b1 << 8) | b2;
           if (mpqn > 0) {
-            detectedBpm = Math.round(60000000 / mpqn);
+            const rawBpm = 60000000 / mpqn;
+            const rounded = Math.round(rawBpm * 10) / 10;
+            detectedBpm =
+              Math.abs(rounded - Math.round(rounded)) < 0.06
+                ? Math.round(rounded)
+                : rounded;
           }
         } else if (metaType === 0x58 && metaLen >= 2 && !detectedTimeSig) {
           const numer = reader.readUint8();

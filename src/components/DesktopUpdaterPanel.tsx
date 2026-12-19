@@ -39,6 +39,7 @@ export function DesktopUpdaterPanel({
   const [autoCheckInput, setAutoCheckInput] = useState(true);
   const [settingsError, setSettingsError] = useState<string | null>(null);
   const [savingSettings, setSavingSettings] = useState(false);
+  const [applyingUpdate, setApplyingUpdate] = useState(false);
   const [installError, setInstallError] = useState<string | null>(null);
 
   useEffect(() => {
@@ -86,7 +87,13 @@ export function DesktopUpdaterPanel({
       : null;
 
   const activeAsset =
-    mode === 'patch' ? available?.patch : mode === 'full' ? available?.fullZip : null;
+    mode === 'patch'
+      ? available?.patch
+      : mode === 'portable'
+      ? available?.portableExe
+      : mode === 'full'
+      ? available?.fullZip
+      : null;
 
   const handleCheckNow = async () => {
     const api = window.vocastudioDesktop;
@@ -130,9 +137,18 @@ export function DesktopUpdaterPanel({
     const api = window.vocastudioDesktop;
     if (!api) return;
     setInstallError(null);
-    const res = await api.installUpdateAndRestart();
-    if (!res.ok) {
-      setInstallError(res.error || 'Unable to launch Windows update helper.');
+    setApplyingUpdate(true);
+    try {
+      const res = await api.installUpdateAndRestart();
+      if (!res.ok) {
+        setApplyingUpdate(false);
+        setInstallError(res.error || 'Unable to launch Windows update helper.');
+      }
+    } catch (err) {
+      setApplyingUpdate(false);
+      setInstallError(
+        err instanceof Error ? err.message : 'Unable to launch Windows update helper.'
+      );
     }
   };
 
@@ -227,14 +243,28 @@ export function DesktopUpdaterPanel({
 
         <div className="text-[11px] font-mono tabular-nums text-[#94A3B8]">
           Windows x64 · v{installedVersion}
+          {updater?.isPortableExecutable ? ' · Portable .exe' : ''}
           {available && mode && (
             <>
               {' '}
-              · {mode === 'patch' ? 'App Patch' : 'Full Package'} (
-              {formatBytes(activeAsset?.sizeBytes)})
+              ·{' '}
+              {mode === 'patch'
+                ? 'App Patch'
+                : mode === 'portable'
+                ? 'Portable Update'
+                : 'Full Package'}{' '}
+              ({formatBytes(activeAsset?.sizeBytes)})
             </>
           )}
         </div>
+
+        {updater?.justUpdatedFromVersion &&
+          updater.justUpdatedFromVersion !== installedVersion &&
+          !isAvailable && (
+            <p className="text-[11px] text-[#4ADE80] bg-[#22C55E]/10 border border-[#22C55E]/30 rounded px-2.5 py-1.5 leading-relaxed">
+              Successfully updated from v{updater.justUpdatedFromVersion} to v{installedVersion}.
+            </p>
+          )}
 
         {available && available.releaseNotes.length > 0 && (
           <ul className="space-y-1 pt-2 border-t border-[#242D3D] text-[11px] text-[#CBD5E1]">
@@ -288,11 +318,16 @@ export function DesktopUpdaterPanel({
           {isReadyToInstall ? (
             <button
               type="button"
+              disabled={applyingUpdate}
               onClick={() => void handleInstallAndRestart()}
-              className="flex-1 py-2 px-3 rounded-md bg-[#22C55E] text-[#0B0E14] hover:bg-[#4ADE80] text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer whitespace-nowrap"
+              className="flex-1 py-2 px-3 rounded-md bg-[#22C55E] text-[#0B0E14] hover:bg-[#4ADE80] text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer whitespace-nowrap disabled:opacity-70"
             >
-              <RotateCw className="w-3.5 h-3.5 shrink-0" />
-              <span>Restart &amp; Apply</span>
+              {applyingUpdate ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+              ) : (
+                <RotateCw className="w-3.5 h-3.5 shrink-0" />
+              )}
+              <span>{applyingUpdate ? 'Applying & Restarting...' : 'Restart & Apply'}</span>
             </button>
           ) : isDownloading ? (
             <button

@@ -863,12 +863,13 @@ export default function App() {
     try {
       const nextBpm = payload.bpm || project.bpm;
       const nextTimeSig = payload.timeSignature || project.timeSignature;
+      const nextKey = payload.musicalKey || project.musicalKey;
       const placed = placeVocalArrangement({
         lyrics: payload.lyrics,
         languageMode: project.languageMode,
         bpm: nextBpm,
         timeSignature: nextTimeSig,
-        musicalKey: project.musicalKey,
+        musicalKey: nextKey,
         vocalStyle: project.vocalStyle,
         engine: project.engine,
         voicebankId: activeVoicebank.id,
@@ -888,6 +889,7 @@ export default function App() {
         lyrics: payload.lyrics,
         bpm: nextBpm,
         timeSignature: nextTimeSig,
+        musicalKey: nextKey,
         voicebankId: activeVoicebank.id,
         midiGuide: payload.lrcLines.length > 0 ? null : project.midiGuide ?? null,
         lrcLines: payload.lrcLines.length > 0 ? payload.lrcLines : null,
@@ -926,12 +928,14 @@ export default function App() {
     try {
       const nextBpm = payload.detectedBpm || project.bpm;
       const nextTimeSig = payload.detectedTimeSignature || project.timeSignature;
+      const nextKey = payload.musicalKey || project.musicalKey;
+      const nextLyrics = payload.lyrics?.trim() ? payload.lyrics : project.lyrics;
       const placed = placeVocalArrangement({
-        lyrics: project.lyrics,
+        lyrics: nextLyrics,
         languageMode: project.languageMode,
         bpm: nextBpm,
         timeSignature: nextTimeSig,
-        musicalKey: project.musicalKey,
+        musicalKey: nextKey,
         vocalStyle: project.vocalStyle,
         engine: project.engine,
         voicebankId: activeVoicebank.id,
@@ -947,11 +951,13 @@ export default function App() {
         ...project,
         id: `song-pitch-${Date.now()}`,
         title: payload.title || project.title,
+        lyrics: nextLyrics,
         bpm: nextBpm,
         timeSignature: nextTimeSig,
+        musicalKey: nextKey,
         voicebankId: activeVoicebank.id,
         midiGuide: null,
-        lrcLines: null,
+        lrcLines: payload.lrcLines && payload.lrcLines.length > 0 ? payload.lrcLines : null,
         notes: placed.notes,
         lanes: placed.lanes,
         recommendation: placed.recommendation,
@@ -968,7 +974,7 @@ export default function App() {
       setNeedsRetune(false);
       centerRollOnNotes(nextProject.notes);
       showToast(
-        `Copied vocal pitch (${payload.pitchResult.notes.length} YIN notes at ${nextBpm} BPM · ${nextTimeSig})`
+        `Copied vocal pitch (${payload.pitchResult.notes.length} notes at ${nextBpm} BPM · ${nextTimeSig})`
       );
     } catch (err) {
       setErrorMsg(
@@ -988,12 +994,13 @@ export default function App() {
       const nextBpm = payload.detectedBpm || payload.bpm || project.bpm;
       const nextTimeSig =
         payload.detectedTimeSignature || payload.timeSignature || project.timeSignature;
+      const nextKey = payload.musicalKey || project.musicalKey;
       const placed = placeVocalArrangement({
         lyrics: payload.lyrics,
         languageMode: project.languageMode,
         bpm: nextBpm,
         timeSignature: nextTimeSig,
-        musicalKey: project.musicalKey,
+        musicalKey: nextKey,
         vocalStyle: project.vocalStyle,
         engine: project.engine,
         voicebankId: activeVoicebank.id,
@@ -1013,6 +1020,7 @@ export default function App() {
         lyrics: payload.lyrics,
         bpm: nextBpm,
         timeSignature: nextTimeSig,
+        musicalKey: nextKey,
         voicebankId: activeVoicebank.id,
         midiGuide: null,
         lrcLines: payload.lrcLines.length > 0 ? payload.lrcLines : null,
