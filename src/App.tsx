@@ -54,7 +54,7 @@ import type {
   ApplySongPitchPayload,
 } from './components/SongImportPanel';
 import { ExportModal } from './components/ExportModal';
-import { FLBridgeModal } from './components/FLBridgeModal';
+import { Vst3Modal } from './components/Vst3Modal';
 import { PatchNotesModal } from './components/PatchNotesModal';
 
 const STORAGE_KEY = 'vocastudio_active_project_v1';
@@ -156,7 +156,7 @@ export default function App() {
   );
 
   const [showExportModal, setShowExportModal] = useState(false);
-  const [showFLBridgeModal, setShowFLBridgeModal] = useState(false);
+  const [showVst3Modal, setShowVst3Modal] = useState(false);
   const [showPresetsModal, setShowPresetsModal] = useState(false);
   const [showPatchNotesModal, setShowPatchNotesModal] = useState(false);
   const [hasDesktopUpdate, setHasDesktopUpdate] = useState(false);
@@ -742,12 +742,13 @@ export default function App() {
       try {
         const parsedGuide = parseStandardMidiFile(buf, fileName);
         const nextBpm = parsedGuide.bpm ?? project.bpm;
+        const nextTimeSig = parsedGuide.timeSignature ?? project.timeSignature;
 
         const placed = placeVocalArrangement({
           lyrics: project.lyrics,
           languageMode: project.languageMode,
           bpm: nextBpm,
-          timeSignature: project.timeSignature,
+          timeSignature: nextTimeSig,
           musicalKey: project.musicalKey,
           vocalStyle: project.vocalStyle,
           engine: project.engine,
@@ -764,6 +765,7 @@ export default function App() {
           id: `custom-${Date.now()}`,
           title: placed.title || project.title,
           bpm: nextBpm,
+          timeSignature: nextTimeSig,
           voicebankId: activeVoicebank.id,
           midiGuide: parsedGuide,
           lrcLines: null,
@@ -782,7 +784,7 @@ export default function App() {
         setSelectedNoteId(nextProject.notes[0]?.id || null);
         setNeedsRetune(false);
         showToast(
-          `Imported "${fileName}" (${parsedGuide.notes.length} notes) & aligned ${nextProject.notes.length} blocks`
+          `Imported "${fileName}" (${parsedGuide.notes.length} notes, ${nextBpm} BPM · ${nextTimeSig})`
         );
       } catch (err) {
         setErrorMsg(
@@ -859,11 +861,13 @@ export default function App() {
     handleStopAudio();
     setErrorMsg(null);
     try {
+      const nextBpm = payload.bpm || project.bpm;
+      const nextTimeSig = payload.timeSignature || project.timeSignature;
       const placed = placeVocalArrangement({
         lyrics: payload.lyrics,
         languageMode: project.languageMode,
-        bpm: project.bpm,
-        timeSignature: project.timeSignature,
+        bpm: nextBpm,
+        timeSignature: nextTimeSig,
         musicalKey: project.musicalKey,
         vocalStyle: project.vocalStyle,
         engine: project.engine,
@@ -882,6 +886,8 @@ export default function App() {
         id: `song-lyrics-${Date.now()}`,
         title: payload.title || placed.title,
         lyrics: payload.lyrics,
+        bpm: nextBpm,
+        timeSignature: nextTimeSig,
         voicebankId: activeVoicebank.id,
         midiGuide: payload.lrcLines.length > 0 ? null : project.midiGuide ?? null,
         lrcLines: payload.lrcLines.length > 0 ? payload.lrcLines : null,
@@ -901,7 +907,7 @@ export default function App() {
       setNeedsRetune(false);
       centerRollOnNotes(nextProject.notes);
       showToast(
-        `Extracted lyrics for "${nextProject.title}" (${nextProject.notes.length} blocks${
+        `Extracted lyrics for "${nextProject.title}" (${nextProject.notes.length} blocks, ${nextBpm} BPM · ${nextTimeSig}${
           payload.lrcLines.length > 0 ? ', LRC timed' : ''
         })`
       );
@@ -919,11 +925,12 @@ export default function App() {
     setErrorMsg(null);
     try {
       const nextBpm = payload.detectedBpm || project.bpm;
+      const nextTimeSig = payload.detectedTimeSignature || project.timeSignature;
       const placed = placeVocalArrangement({
         lyrics: project.lyrics,
         languageMode: project.languageMode,
         bpm: nextBpm,
-        timeSignature: project.timeSignature,
+        timeSignature: nextTimeSig,
         musicalKey: project.musicalKey,
         vocalStyle: project.vocalStyle,
         engine: project.engine,
@@ -941,6 +948,7 @@ export default function App() {
         id: `song-pitch-${Date.now()}`,
         title: payload.title || project.title,
         bpm: nextBpm,
+        timeSignature: nextTimeSig,
         voicebankId: activeVoicebank.id,
         midiGuide: null,
         lrcLines: null,
@@ -960,7 +968,7 @@ export default function App() {
       setNeedsRetune(false);
       centerRollOnNotes(nextProject.notes);
       showToast(
-        `Copied vocal pitch (${payload.pitchResult.notes.length} YIN notes at ${nextBpm} BPM)`
+        `Copied vocal pitch (${payload.pitchResult.notes.length} YIN notes at ${nextBpm} BPM · ${nextTimeSig})`
       );
     } catch (err) {
       setErrorMsg(
@@ -977,12 +985,14 @@ export default function App() {
     handleStopAudio();
     setErrorMsg(null);
     try {
-      const nextBpm = payload.detectedBpm || project.bpm;
+      const nextBpm = payload.detectedBpm || payload.bpm || project.bpm;
+      const nextTimeSig =
+        payload.detectedTimeSignature || payload.timeSignature || project.timeSignature;
       const placed = placeVocalArrangement({
         lyrics: payload.lyrics,
         languageMode: project.languageMode,
         bpm: nextBpm,
-        timeSignature: project.timeSignature,
+        timeSignature: nextTimeSig,
         musicalKey: project.musicalKey,
         vocalStyle: project.vocalStyle,
         engine: project.engine,
@@ -1002,6 +1012,7 @@ export default function App() {
         title: payload.title || placed.title,
         lyrics: payload.lyrics,
         bpm: nextBpm,
+        timeSignature: nextTimeSig,
         voicebankId: activeVoicebank.id,
         midiGuide: null,
         lrcLines: payload.lrcLines.length > 0 ? payload.lrcLines : null,
@@ -1021,7 +1032,7 @@ export default function App() {
       setNeedsRetune(false);
       centerRollOnNotes(nextProject.notes);
       showToast(
-        `Matched "${nextProject.title}" lyrics & copied ${payload.pitchResult.notes.length} vocal pitch contours (${nextBpm} BPM)`
+        `Matched "${nextProject.title}" lyrics & vocal pitch (${nextBpm} BPM · ${nextTimeSig})`
       );
     } catch (err) {
       setErrorMsg(
@@ -1357,8 +1368,8 @@ export default function App() {
         case 'open-export':
           setShowExportModal(true);
           break;
-        case 'open-fl-bridge':
-          setShowFLBridgeModal(true);
+        case 'open-vst3':
+          setShowVst3Modal(true);
           break;
         case 'open-presets':
           setShowPresetsModal(true);
@@ -1450,7 +1461,7 @@ export default function App() {
         isPatchNotesOpen={showPatchNotesModal}
         onOpenPatchNotes={() => setShowPatchNotesModal((v) => !v)}
         onOpenPresets={() => setShowPresetsModal(true)}
-        onOpenFLBridge={() => setShowFLBridgeModal(true)}
+        onOpenVst3={() => setShowVst3Modal(true)}
         onOpenExport={() => setShowExportModal(true)}
         hasDesktopUpdate={hasDesktopUpdate}
         engine={project.engine}
@@ -1621,7 +1632,7 @@ export default function App() {
           onApplyExtractedLyrics={handleApplyExtractedLyrics}
           onApplyExtractedPitch={handleApplyExtractedPitch}
           onApplyLyricsAndPitch={handleApplyLyricsAndPitch}
-          onOpenFLBridge={() => setShowFLBridgeModal(true)}
+          onOpenVst3={() => setShowVst3Modal(true)}
           onNotify={showToast}
         />
       </main>
@@ -1634,10 +1645,10 @@ export default function App() {
         />
       )}
 
-      {showFLBridgeModal && (
-        <FLBridgeModal
+      {showVst3Modal && (
+        <Vst3Modal
           project={project}
-          onClose={() => setShowFLBridgeModal(false)}
+          onClose={() => setShowVst3Modal(false)}
           onNotify={showToast}
         />
       )}

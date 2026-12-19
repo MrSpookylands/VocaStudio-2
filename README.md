@@ -9,10 +9,10 @@ VocaStudio is a deterministic vocal synthesizer phrasing, tuning, and lyric-timi
   - **OpenUTAU** (`.ustx`) with contextual VCV alias chaining, curve mapping (`pitd`, `tenc`, `brec`, `genc`, `dyn`), and YamlDotNet-safe schema output.
   - **VOCALOID 5–7** (`.vpr`) and **VOCALOID4 / Piapro Studio** (`.vsqx`) with locked Yamaha EN/JP X-SAMPA phonemes (`<p lock="1">`).
   - **Standard MIDI** (`.mid` with lyrics & pitch bends, or clean `.midi`).
-- **FL Studio Compatibility**:
-  - Export sanitized **Piano Roll `.pyscript`** files (including optional append mode) for FL Studio 21.1+.
-  - Launch inside **Fruity HTML NoteBook** using the generated launcher or web URL.
-  - Optional loopback-only (`127.0.0.1`) **Local Host** toggle inside the Windows desktop app (zero open ports by default, zero ASIO locks).
+- **VST3 Plugin Integration (`VocaStudio.vst3`)**:
+  - Replaces the previous localhost bridge with a zero-port Steinberg VST 3.7+ C++17 plugin (`vst3-plugin/`) for **FL Studio**, **Synthesizer V** (paired inside a VST3 host), and other DAWs.
+  - Export standard **`.vstpreset`** files containing the full melody, lyrics metadata, tempo, vibrato, and expression lanes (`VSP1` state chunk).
+  - Optional sanitized **Piano Roll `.pyscript`** helper for direct FL Studio 21.1+ note injection.
 - **Song Import & DSP Vocal Pitch Tracking**:
   - Resolve song links or Artist–Title lookups across Spotify, Apple Music, YouTube, SoundCloud, Bandcamp, Deezer, Tidal, Audiomack, Vimeo, Archive.org, Genius, LRCLIB, or direct audio/`.lrc` URLs (plus local audio and `.lrc` upload).
   - Enhanced LRC parser that strips word-level timestamps, honors `[offset:ms]`, skips non-lyric markers, and keeps inter-line pacing natural.
@@ -35,6 +35,8 @@ Every tagged release (`v*`) publishes all artifacts on the GitHub Releases page:
 | `VocaStudio-Windows-x64.zip` | Ready-to-run Windows folder (extract and double-click `VocaStudio.exe`). Supports fast in-app `app.asar` patch updates. |
 | `VocaStudio-Portable-<version>.exe` | Single-file portable Windows executable. |
 | `VocaStudio-Setup-<version>.exe` | Windows installer with Start Menu/Desktop shortcuts and `.vsp` file association. |
+| `VocaStudio-VST3-Windows-x64.zip` | Compiled `VocaStudio.vst3` plugin bundle for FL Studio, Synthesizer V (in VST3 hosts), and DAWs. |
+| `VocaStudio-VST3-Source.zip` | Complete C++17 VST3 plugin source kit (CMake + Steinberg VST3 SDK v3.7.12). |
 | `app.asar` | Small app-only patch asset consumed by the in-app auto-updater when the Electron runtime matches. |
 | `update-manifest.json` | Version, Electron runtime version, release notes, sizes, and SHA-256 hashes for both update tracks. |
 | `SHA256SUMS.txt` | Checksums for verifying every downloaded release file. |

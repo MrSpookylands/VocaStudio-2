@@ -144,6 +144,7 @@ export interface MidiGuideNote {
 export interface MidiGuideTrack {
   fileName: string;
   bpm?: number;
+  timeSignature?: TimeSignature;
   notes: MidiGuideNote[];
 }
 
@@ -192,6 +193,8 @@ export interface SongResolveResult {
   artist: string;
   album?: string;
   durationSec?: number;
+  bpm?: number;
+  timeSignature?: TimeSignature;
   syncedLyrics?: string | null;
   plainLyrics?: string | null;
   lrcLines: LrcTimedLine[];

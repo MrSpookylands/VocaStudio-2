@@ -2,6 +2,36 @@ import type { PatchNoteEntry } from '../types/studio';
 
 export const PATCH_NOTES: PatchNoteEntry[] = [
   {
+    version: '1.7.3',
+    date: 'Dec 19, 2026',
+    title: 'Native VST3 Plugin Bridge & FL Bridge Renamed to VST3',
+    summary:
+      'Replaced the FL Studio localhost HTTP server with a Steinberg VST 3.7+ compatible C++17 plugin (VocaStudio.vst3) and standard .vstpreset export for FL Studio, Synthesizer V (in VST3 hosts), and other DAWs.',
+    changes: [
+      'Renamed the FL Bridge navigation tab, Desktop App shortcuts, and File menu entry to VST3.',
+      'Removed the embedded Electron localhost server (127.0.0.1 HTTP host) and Fruity HTML NoteBook launcher so VocaStudio opens zero network ports.',
+      'Added a full C++17 Steinberg VST3 plugin project (vst3-plugin/) featuring host transport sync, sample-accurate MIDI Note Out with loop-wrap safety, live MIDI pass-through, 11 automatable parameters, and a toggleable vocal-guide preview synth.',
+      'Added Steinberg .vstpreset binary export using the exact VSP1 state chunk format shared with VocaStudio.vst3, allowing instant arrangement loading inside FL Studio and DAWs paired with Synthesizer V.',
+      'Updated the VST3 panel and GitHub Releases workflow to build and publish VocaStudio-VST3-Windows-x64.zip alongside the downloadable C++17 VST3 Source Kit.',
+      'Kept the FL Studio 21.1+ Piano Roll .pyscript exporter available as an optional zero-plugin helper inside the VST3 panel.',
+    ],
+  },
+  {
+    version: '1.7.2',
+    date: 'Dec 19, 2026',
+    title: 'Synth V Audio & Phoneme Fixes, Copy Vocal Pitch Overhaul, Auto BPM/Meter & Cross-Export Fixes',
+    summary:
+      'Fixed Synth V audio spikes and silent notes, rebuilt YIN vocal pitch tracking for clean undistorted copying, added automatic BPM & time signature detection on song/MIDI imports, and resolved cross-engine export curve bugs.',
+    changes: [
+      'Fixed random audio spikes in Synthesizer V (.svp) exports: scaled tension and breathiness from percentages (-100..100) to Synth V\'s native -1..1 range, clamped loudness/pitch/tone curves, switched automation lanes to linear interpolation to stop spline overshoot, fixed vibrato depth/modulation fields (dF0Vbr / dF0VbrMod), and trimmed overlapping same-track notes.',
+      'Fixed silent Synth V notes missing phonemes: Japanese notes now export valid Romaji phonemes instead of blank strings, English notes fall back cleanly if a phoneme is invalid, common pop words (yeah, woah, gonna, wanna, gotta, kinda, ooh, aah, okay) were added to the lexicon, and editing a note lyric in the Inspector automatically refreshes its phoneme.',
+      'Overhauled Copy Vocal Pitch (YIN DSP tracker): upgraded to a 2-stage vocal bandpass (130–1050 Hz) with Hann windowing and adaptive noise gating, tightened clarity and octave-jump smoothing, capped pitch bends to ±65 cents, reset bent contours on subdivided syllables, and prevented stacked/overlapping notes.',
+      'Added automatic BPM & time signature (4/4, 3/4, 6/8) detection and application across Song Import (Deezer track BPM + full-band onset/meter analysis) and Standard MIDI (.mid) imports.',
+      'Fixed uncaught cross-export bugs: removed a 100× tension/breathiness overflow in OpenUTAU (.ustx) exports, fixed neutral-zero mapping for bipolar Synth V/OpenUTAU curves in Vocaloid 5–7 (.vpr) exports, prevented note overlaps in .vpr exports, and restored package version alignment for the Windows auto-updater and GitHub Releases.',
+      'Added the in-app Windows Desktop Auto-Updater (Published Web URL + GitHub Releases, ~1 MB app.asar patch with full zip fallback, SHA-256 verification, and rollback swap) plus GitHub Actions release packaging.',
+    ],
+  },
+  {
     version: '1.7.1',
     date: 'Dec 18, 2026',
     title: 'In-App Windows Zip Builder, FL Studio Local Host, Song Spacing Fixes & Patch Notes Modal',

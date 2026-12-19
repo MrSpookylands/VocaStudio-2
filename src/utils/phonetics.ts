@@ -179,7 +179,7 @@ export function getPhoneticTargetSpec(
 /* ============================================================================
  * 1. Canonical Japanese Mora -> Romaji & Yamaha JP X-SAMPA Tables
  * ========================================================================== */
-const KANA_TO_ROMAJI: Record<string, string> = {
+export const KANA_TO_ROMAJI: Record<string, string> = {
   あ: 'a', い: 'i', う: 'u', え: 'e', お: 'o',
   か: 'ka', き: 'ki', く: 'ku', け: 'ke', こ: 'ko',
   さ: 'sa', し: 'shi', す: 'su', せ: 'se', そ: 'so',
@@ -398,7 +398,7 @@ function replaceCommonKanjiWithKana(word: string): string {
   return out;
 }
 
-function splitJapaneseWordIntoKanaMoras(rawWord: string): string[] {
+export function splitJapaneseWordIntoKanaMoras(rawWord: string): string[] {
   const expanded = katakanaToHiragana(replaceCommonKanjiWithKana(rawWord));
   const hasKana = /[\u3040-\u309f]/.test(expanded);
 
@@ -636,6 +636,7 @@ const ENGLISH_PRON_LEXICON: Record<
   Array<{ lyric: string; phones: string[]; stressed?: boolean }>
 > = {
   a: [{ lyric: 'a', phones: ['ax'] }],
+  aah: [{ lyric: 'aah', phones: ['aa'] }],
   above: [
     { lyric: 'a', phones: ['ax'] },
     { lyric: 'bove', phones: ['b', 'ah', 'v'], stressed: true },
@@ -644,6 +645,34 @@ const ENGLISH_PRON_LEXICON: Record<
     { lyric: 'a', phones: ['ax'] },
     { lyric: 'gain', phones: ['g', 'eh', 'n'], stressed: true },
   ],
+  gonna: [
+    { lyric: 'gon', phones: ['g', 'ah', 'n'], stressed: true },
+    { lyric: 'na', phones: ['n', 'ax'] },
+  ],
+  gotta: [
+    { lyric: 'got', phones: ['g', 'aa', 't'], stressed: true },
+    { lyric: 'ta', phones: ['t', 'ax'] },
+  ],
+  kinda: [
+    { lyric: 'kin', phones: ['k', 'ay', 'n'], stressed: true },
+    { lyric: 'da', phones: ['d', 'ax'] },
+  ],
+  ok: [
+    { lyric: 'o', phones: ['ow'] },
+    { lyric: 'k', phones: ['k', 'ey'], stressed: true },
+  ],
+  okay: [
+    { lyric: 'o', phones: ['ow'] },
+    { lyric: 'kay', phones: ['k', 'ey'], stressed: true },
+  ],
+  ooh: [{ lyric: 'ooh', phones: ['uw'] }],
+  wanna: [
+    { lyric: 'wan', phones: ['w', 'aa', 'n'], stressed: true },
+    { lyric: 'na', phones: ['n', 'ax'] },
+  ],
+  whoa: [{ lyric: 'whoa', phones: ['w', 'ow'] }],
+  woah: [{ lyric: 'woah', phones: ['w', 'ow'] }],
+  yeah: [{ lyric: 'yeah', phones: ['y', 'ae'] }],
   all: [{ lyric: 'all', phones: ['ao', 'l'], stressed: true }],
   alone: [
     { lyric: 'a', phones: ['ax'] },

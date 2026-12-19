@@ -13,6 +13,7 @@ import type {
   LrcTimedLine,
   SongResolveResult,
   SynthEngine,
+  TimeSignature,
   VoicebankProfile,
 } from '../types/studio';
 import { SYNTH_PROFILES } from '../data/synthProfiles';
@@ -34,6 +35,8 @@ export interface ApplySongLyricsPayload {
   artist?: string;
   lyrics: string;
   lrcLines: LrcTimedLine[];
+  bpm?: number;
+  timeSignature?: TimeSignature;
 }
 
 export interface ApplySongPitchPayload {
@@ -43,6 +46,7 @@ export interface ApplySongPitchPayload {
   pitchResult: PitchTrackingResult;
   preserveRange: boolean;
   detectedBpm?: number;
+  detectedTimeSignature?: TimeSignature;
 }
 
 interface SongImportPanelProps {
@@ -236,6 +240,8 @@ export function SongImportPanel({
       artist: resolved?.artist,
       lyrics: effectiveLyrics,
       lrcLines: effectiveLrcLines,
+      bpm: resolved?.bpm,
+      timeSignature: resolved?.timeSignature,
     });
   };
 
@@ -253,7 +259,12 @@ export function SongImportPanel({
         title: effectiveTitle,
         pitchResult,
         preserveRange: !foldToVoicebank,
-        detectedBpm: autoDetectBpm ? pitchResult.detectedBpm : undefined,
+        detectedBpm: autoDetectBpm
+          ? resolved?.bpm || pitchResult.detectedBpm
+          : undefined,
+        detectedTimeSignature: autoDetectBpm
+          ? resolved?.timeSignature || pitchResult.detectedTimeSignature
+          : undefined,
       });
     } catch (err) {
       setErrorMsg(
@@ -273,7 +284,14 @@ export function SongImportPanel({
         lrcLines: effectiveLrcLines,
         pitchResult,
         preserveRange: !foldToVoicebank,
-        detectedBpm: autoDetectBpm ? pitchResult.detectedBpm : undefined,
+        bpm: resolved?.bpm,
+        timeSignature: resolved?.timeSignature,
+        detectedBpm: autoDetectBpm
+          ? resolved?.bpm || pitchResult.detectedBpm
+          : undefined,
+        detectedTimeSignature: autoDetectBpm
+          ? resolved?.timeSignature || pitchResult.detectedTimeSignature
+          : undefined,
       });
     } catch (err) {
       setErrorMsg(
@@ -379,9 +397,11 @@ export function SongImportPanel({
 
           <div className="grid grid-cols-3 gap-1.5 text-[10px] font-mono tabular-nums pt-1 border-t border-[#242D3D]/80">
             <div className="p-1.5 rounded bg-[#0B0E14]">
-              <div className="text-[#64748B]">DURATION</div>
+              <div className="text-[#64748B]">TEMPO / LEN</div>
               <div className="text-[#F1F5F9] mt-0.5">
-                {formatDuration(resolved.durationSec)}
+                {resolved.bpm
+                  ? `${resolved.bpm} BPM`
+                  : formatDuration(resolved.durationSec)}
               </div>
             </div>
             <div className="p-1.5 rounded bg-[#0B0E14]">
@@ -568,7 +588,7 @@ export function SongImportPanel({
             {midiToNoteName(lastPitchResult.maxMidi)}
           </span>
           <span className="text-[#22C55E]">
-            {lastPitchResult.detectedBpm} BPM
+            {lastPitchResult.detectedBpm} BPM · {lastPitchResult.detectedTimeSignature}
           </span>
         </div>
       )}

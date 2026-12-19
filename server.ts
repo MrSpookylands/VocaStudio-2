@@ -12,6 +12,11 @@ import {
   resolveReadyPatchAsarPath,
   startDesktopBuild,
 } from './server/desktopBuildService.ts';
+import {
+  ensureVst3SourceZip,
+  getVst3ArtifactStatus,
+  resolveReadyVst3WinZip,
+} from './server/vst3PackageService.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -207,6 +212,35 @@ async function startServer() {
       `attachment; filename="${checksums.fileName}"`
     );
     res.sendFile(checksums.filePath);
+  });
+
+  app.get('/api/vst3/status', (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.json(getVst3ArtifactStatus());
+  });
+
+  app.get('/api/vst3/download', (req, res) => {
+    const artifact = resolveReadyVst3WinZip();
+    if (!artifact) {
+      res.status(404).json({
+        error:
+          'Compiled Windows VST3 bundle is built via GitHub Releases on windows-latest. Download the VST3 Source Kit or grab the compiled release from GitHub.',
+      });
+      return;
+    }
+    streamArtifactWithRange(req, res, artifact, 'application/zip');
+  });
+
+  app.get('/api/vst3/source-zip', async (req, res) => {
+    try {
+      const artifact = await ensureVst3SourceZip();
+      streamArtifactWithRange(req, res, artifact, 'application/zip');
+    } catch (err) {
+      const message =
+        err instanceof Error ? err.message : 'Unable to package VST3 source kit.';
+      res.status(500).json({ error: message });
+    }
   });
 
   if (process.env.NODE_ENV !== 'production') {

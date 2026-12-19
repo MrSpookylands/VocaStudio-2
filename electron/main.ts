@@ -8,9 +8,7 @@ import {
   type IpcMainInvokeEvent,
   type MenuItemConstructorOptions,
 } from 'electron';
-import fsSync from 'node:fs';
 import fs from 'node:fs/promises';
-import http from 'node:http';
 import path from 'node:path';
 import {
   resolveSongLinkOrQuery,
@@ -52,7 +50,8 @@ const ALLOWED_SAVE_EXTS = new Set([
   '.mid',
   '.midi',
   '.pyscript',
-  '.html',
+  '.vstpreset',
+  '.zip',
 ]);
 
 let mainWindow: BrowserWindow | null = null;
@@ -61,264 +60,6 @@ let lastExportDir = '';
 let pendingOpenProjectPath: string | null = extractVspArg(process.argv);
 const authorizedProjectPaths = new Set<string>();
 const desktopUpdater = new DesktopUpdaterService(() => mainWindow);
-
-interface FlLocalServerStatus {
-  running: boolean;
-  url: string | null;
-  port: number | null;
-  error?: string;
-}
-
-let flLocalServer: http.Server | null = null;
-let flLocalServerPort: number | null = null;
-
-const STATIC_MIME_TYPES: Record<string, string> = {
-  '.html': 'text/html; charset=utf-8',
-  '.js': 'application/javascript; charset=utf-8',
-  '.mjs': 'application/javascript; charset=utf-8',
-  '.cjs': 'application/javascript; charset=utf-8',
-  '.css': 'text/css; charset=utf-8',
-  '.json': 'application/json; charset=utf-8',
-  '.svg': 'image/svg+xml',
-  '.png': 'image/png',
-  '.jpg': 'image/jpeg',
-  '.jpeg': 'image/jpeg',
-  '.webp': 'image/webp',
-  '.ico': 'image/x-icon',
-  '.woff': 'font/woff',
-  '.woff2': 'font/woff2',
-  '.ttf': 'font/ttf',
-  '.wasm': 'application/wasm',
-};
-
-function getFlServerStatusSnapshot(): FlLocalServerStatus {
-  if (flLocalServer && flLocalServer.listening && flLocalServerPort) {
-    return {
-      running: true,
-      url: `http://127.0.0.1:${flLocalServerPort}`,
-      port: flLocalServerPort,
-    };
-  }
-  return { running: false, url: null, port: null };
-}
-
-function createFlStaticHandler(distRoot: string): http.RequestListener {
-  const indexHtmlPath = path.join(distRoot, 'index.html');
-
-  return (req, res) => {
-    const method = (req.method || 'GET').toUpperCase();
-    if (method !== 'GET' && method !== 'HEAD') {
-      res.writeHead(405, {
-        'Content-Type': 'text/plain; charset=utf-8',
-        'X-Content-Type-Options': 'nosniff',
-        'Cache-Control': 'no-store',
-        Allow: 'GET, HEAD',
-      });
-      res.end('Method Not Allowed');
-      return;
-    }
-
-    let reqPath = '/';
-    try {
-      const parsedUrl = new URL(req.url || '/', 'http://127.0.0.1');
-      reqPath = decodeURIComponent(parsedUrl.pathname);
-    } catch {
-      res.writeHead(400, {
-        'Content-Type': 'text/plain; charset=utf-8',
-        'X-Content-Type-Options': 'nosniff',
-      });
-      res.end('Bad Request');
-      return;
-    }
-
-    if (reqPath.includes('\0')) {
-      res.writeHead(400, {
-        'Content-Type': 'text/plain; charset=utf-8',
-        'X-Content-Type-Options': 'nosniff',
-      });
-      res.end('Bad Request');
-      return;
-    }
-
-    const relativeCandidate = reqPath === '/' ? 'index.html' : reqPath.replace(/^\/+/, '');
-    const candidatePath = path.resolve(distRoot, relativeCandidate);
-    const isInsideDist =
-      candidatePath === distRoot || candidatePath.startsWith(distRoot + path.sep);
-
-    if (!isInsideDist) {
-      res.writeHead(403, {
-        'Content-Type': 'text/plain; charset=utf-8',
-        'X-Content-Type-Options': 'nosniff',
-      });
-      res.end('Forbidden');
-      return;
-    }
-
-    let targetFile = candidatePath;
-    try {
-      const stat = fsSync.statSync(targetFile);
-      if (stat.isDirectory()) {
-        targetFile = path.join(targetFile, 'index.html');
-      }
-      if (!fsSync.statSync(targetFile).isFile()) {
-        throw new Error('Not a file');
-      }
-    } catch {
-      // SPA fallback only for extensionless client routes
-      if (path.extname(relativeCandidate)) {
-        res.writeHead(404, {
-          'Content-Type': 'text/plain; charset=utf-8',
-          'X-Content-Type-Options': 'nosniff',
-          'Cache-Control': 'no-store',
-        });
-        res.end('Not Found');
-        return;
-      }
-      targetFile = indexHtmlPath;
-    }
-
-    const resolvedTarget = path.resolve(targetFile);
-    if (!resolvedTarget.startsWith(distRoot + path.sep)) {
-      res.writeHead(403, {
-        'Content-Type': 'text/plain; charset=utf-8',
-        'X-Content-Type-Options': 'nosniff',
-      });
-      res.end('Forbidden');
-      return;
-    }
-
-    const ext = path.extname(resolvedTarget).toLowerCase();
-    const contentType = STATIC_MIME_TYPES[ext] || 'application/octet-stream';
-
-    res.writeHead(200, {
-      'Content-Type': contentType,
-      'X-Content-Type-Options': 'nosniff',
-      'Cache-Control': 'no-store',
-      'Referrer-Policy': 'no-referrer',
-    });
-
-    if (method === 'HEAD') {
-      res.end();
-      return;
-    }
-
-    const stream = fsSync.createReadStream(resolvedTarget);
-    stream.on('error', () => {
-      if (!res.headersSent) {
-        res.writeHead(500, {
-          'Content-Type': 'text/plain; charset=utf-8',
-          'X-Content-Type-Options': 'nosniff',
-        });
-        res.end('Internal Server Error');
-      } else {
-        res.destroy();
-      }
-    });
-    stream.pipe(res);
-  };
-}
-
-function listenFlServer(server: http.Server, port: number): Promise<number> {
-  return new Promise((resolve, reject) => {
-    const onError = (err: NodeJS.ErrnoException) => {
-      server.removeListener('listening', onListening);
-      reject(err);
-    };
-    const onListening = () => {
-      server.removeListener('error', onError);
-      const addr = server.address();
-      if (addr && typeof addr === 'object') {
-        resolve(addr.port);
-      } else {
-        reject(new Error('Could not determine local server port.'));
-      }
-    };
-    server.once('error', onError);
-    server.once('listening', onListening);
-    server.listen(port, '127.0.0.1');
-  });
-}
-
-async function startFlLocalServer(): Promise<FlLocalServerStatus> {
-  if (flLocalServer && flLocalServer.listening && flLocalServerPort) {
-    return getFlServerStatusSnapshot();
-  }
-
-  const distRoot = path.resolve(__dirname, '../dist');
-  try {
-    const indexStat = await fs.stat(path.join(distRoot, 'index.html'));
-    if (!indexStat.isFile()) {
-      return {
-        running: false,
-        url: null,
-        port: null,
-        error: 'Built web assets (dist/index.html) were not found.',
-      };
-    }
-  } catch {
-    return {
-      running: false,
-      url: null,
-      port: null,
-      error: 'Built web assets (dist/index.html) were not found.',
-    };
-  }
-
-  const server = http.createServer(createFlStaticHandler(distRoot));
-  try {
-    const port = await listenFlServer(server, 3000);
-    flLocalServer = server;
-    flLocalServerPort = port;
-    return getFlServerStatusSnapshot();
-  } catch (err) {
-    const code = (err as NodeJS.ErrnoException)?.code;
-    if (code === 'EADDRINUSE' || code === 'EACCES') {
-      try {
-        const port = await listenFlServer(server, 0);
-        flLocalServer = server;
-        flLocalServerPort = port;
-        return getFlServerStatusSnapshot();
-      } catch (fallbackErr) {
-        server.close();
-        return {
-          running: false,
-          url: null,
-          port: null,
-          error:
-            fallbackErr instanceof Error
-              ? fallbackErr.message
-              : 'Failed to start local FL Studio host.',
-        };
-      }
-    }
-    server.close();
-    return {
-      running: false,
-      url: null,
-      port: null,
-      error:
-        err instanceof Error
-          ? err.message
-          : 'Failed to start local FL Studio host.',
-    };
-  }
-}
-
-async function stopFlLocalServer(): Promise<FlLocalServerStatus> {
-  const srv = flLocalServer;
-  flLocalServer = null;
-  flLocalServerPort = null;
-  if (!srv) {
-    return getFlServerStatusSnapshot();
-  }
-  await new Promise<void>((resolve) => {
-    srv.close(() => resolve());
-    if (typeof srv.closeAllConnections === 'function') {
-      srv.closeAllConnections();
-    }
-  });
-  return getFlServerStatusSnapshot();
-}
 
 function extractVspArg(argv: string[]): string | null {
   for (let i = 1; i < argv.length; i++) {
@@ -457,8 +198,8 @@ function buildAppMenu(): void {
           click: () => sendMenuCommand('open-export'),
         },
         {
-          label: 'FL Studio Bridge...',
-          click: () => sendMenuCommand('open-fl-bridge'),
+          label: 'VST3 Plugin...',
+          click: () => sendMenuCommand('open-vst3'),
         },
         { type: 'separator' },
         { role: 'quit', label: 'Exit' },
@@ -792,21 +533,6 @@ function registerIpcHandlers(): void {
     return await readAuthorizedVspPayload(pending);
   });
 
-  ipcMain.handle('vocastudio:fl-server-status', (event) => {
-    validateIpcSender(event);
-    return getFlServerStatusSnapshot();
-  });
-
-  ipcMain.handle('vocastudio:fl-server-start', async (event) => {
-    validateIpcSender(event);
-    return await startFlLocalServer();
-  });
-
-  ipcMain.handle('vocastudio:fl-server-stop', async (event) => {
-    validateIpcSender(event);
-    return await stopFlLocalServer();
-  });
-
   ipcMain.handle('vocastudio:updater-get-state', (event) => {
     validateIpcSender(event);
     return desktopUpdater.getState();
@@ -880,10 +606,6 @@ if (!gotSingleInstanceLock) {
     registerIpcHandlers();
     await createMainWindow();
     void desktopUpdater.init();
-  });
-
-  app.on('before-quit', () => {
-    void stopFlLocalServer();
   });
 
   app.on('window-all-closed', () => {

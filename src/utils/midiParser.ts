@@ -1,4 +1,4 @@
-import type { MidiGuideNote, MidiGuideTrack } from '../types/studio';
+import type { MidiGuideNote, MidiGuideTrack, TimeSignature } from '../types/studio';
 
 class ByteReader {
   private view: DataView;
@@ -95,6 +95,7 @@ export function parseStandardMidiFile(
   const ppq = Math.max(24, division || 480);
 
   let detectedBpm: number | undefined;
+  let detectedTimeSig: TimeSignature | undefined;
   const trackCandidates: Array<{ notes: MidiGuideNote[]; isDrumOnly: boolean }> = [];
 
   for (let t = 0; t < trackCount && reader.remaining >= 8; t++) {
@@ -146,6 +147,18 @@ export function parseStandardMidiFile(
           const mpqn = (b0 << 16) | (b1 << 8) | b2;
           if (mpqn > 0) {
             detectedBpm = Math.round(60000000 / mpqn);
+          }
+        } else if (metaType === 0x58 && metaLen >= 2 && !detectedTimeSig) {
+          const numer = reader.readUint8();
+          const denomPow = reader.readUint8();
+          const denom = Math.pow(2, denomPow);
+          if (metaLen > 2) reader.skip(metaLen - 2);
+          if (numer === 3 && denom === 4) {
+            detectedTimeSig = '3/4';
+          } else if (numer === 6 && denom === 8) {
+            detectedTimeSig = '6/8';
+          } else if (numer === 4 && denom === 4) {
+            detectedTimeSig = '4/4';
           }
         } else {
           reader.skip(metaLen);
@@ -268,6 +281,7 @@ export function parseStandardMidiFile(
   return {
     fileName,
     bpm: detectedBpm ? Math.min(220, Math.max(50, detectedBpm)) : undefined,
+    timeSignature: detectedTimeSig,
     notes: pool[0].notes,
   };
 }

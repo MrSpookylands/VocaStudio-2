@@ -1,0 +1,43 @@
+{
+  "Name": "VocaStudio",
+  "Version": "1.7.3",
+  "Factory Info": {
+    "Vendor": "VocaStudio",
+    "URL": "https://vocastudio.app",
+    "E-Mail": "mailto:support@vocastudio.app",
+    "Flags": {
+      "Unicode": true,
+      "Classes Discardable": false,
+      "Component Non Discardable": false
+    }
+  },
+  "Classes": [
+    {
+      "CID": "564F434153545544494F50524F433031",
+      "Category": "Audio Module Class",
+      "Name": "VocaStudio",
+      "Vendor": "VocaStudio",
+      "Version": "1.7.3.1",
+      "SDKVersion": "VST 3.7.12",
+      "Sub Categories": [
+        "Instrument",
+        "Synth"
+      ],
+      "Class Flags": 0,
+      "Cardinality": 2147483647,
+      "Snapshots": []
+    },
+    {
+      "CID": "564F434153545544494F4354524C3031",
+      "Category": "Component Controller Class",
+      "Name": "VocaStudio Controller",
+      "Vendor": "VocaStudio",
+      "Version": "1.7.3.1",
+      "SDKVersion": "VST 3.7.12",
+      "Sub Categories": [],
+      "Class Flags": 0,
+      "Cardinality": 2147483647,
+      "Snapshots": []
+    }
+  ]
+}

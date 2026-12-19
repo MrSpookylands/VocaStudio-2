@@ -45,7 +45,7 @@ interface DesktopBuildStateResponse {
 }
 
 interface DesktopBuildPanelProps {
-  onOpenFLBridge: () => void;
+  onOpenVst3: () => void;
   onNotify: (msg: string) => void;
 }
 
@@ -163,7 +163,7 @@ function waitMs(ms: number, signal: AbortSignal): Promise<void> {
 }
 
 export function DesktopBuildPanel({
-  onOpenFLBridge,
+  onOpenVst3,
   onNotify,
 }: DesktopBuildPanelProps) {
   const desktopMode = isDesktopApp();
@@ -489,7 +489,7 @@ export function DesktopBuildPanel({
   if (desktopMode) {
     return (
       <DesktopUpdaterPanel
-        onOpenFLBridge={onOpenFLBridge}
+        onOpenVst3={onOpenVst3}
         onNotify={onNotify}
       />
     );
@@ -756,32 +756,32 @@ export function DesktopBuildPanel({
         </p>
       </div>
 
-      {/* FL Studio Compatibility Section */}
+      {/* VST3 & DAW Compatibility Section */}
       <div className="pt-3 border-t border-[#242D3D] space-y-2">
         <h3 className="text-xs font-semibold text-[#F1F5F9]">
-          Full FL Studio Compatibility
+          VST3 &amp; DAW Compatibility
         </h3>
         <ul className="space-y-1.5 text-[11px] text-[#94A3B8] leading-snug">
           <li className="flex items-start gap-1.5">
             <span className="text-[#38BDF8]" aria-hidden="true">·</span>
-            <span>Runs side-by-side with zero localhost ports or ASIO locks.</span>
+            <span>Zero localhost ports or ASIO locks — runs cleanly beside any DAW.</span>
           </li>
           <li className="flex items-start gap-1.5">
             <span className="text-[#38BDF8]" aria-hidden="true">·</span>
-            <span>Includes a README guide for dropping .pyscript files into FL Studio 21.1+.</span>
+            <span>Export Steinberg .vstpreset files for VocaStudio.vst3 in FL Studio &amp; Synthesizer V.</span>
           </li>
           <li className="flex items-start gap-1.5">
             <span className="text-[#38BDF8]" aria-hidden="true">·</span>
-            <span>Native Open/Save dialogs for .vsp, .mid, .svp, .ustx, .vpr, and .vsqx.</span>
+            <span>Native Open/Save dialogs for .vsp, .vstpreset, .mid, .svp, .ustx, .vpr, and .vsqx.</span>
           </li>
         </ul>
         <button
           type="button"
-          onClick={onOpenFLBridge}
+          onClick={onOpenVst3}
           className="w-full py-2 px-3 rounded-md bg-[#0B0E14] border border-[#242D3D] hover:border-[#38BDF8] text-xs font-medium text-[#CBD5E1] flex items-center justify-center gap-2 transition-colors cursor-pointer whitespace-nowrap"
         >
           <Terminal className="w-3.5 h-3.5 text-[#F59E0B] shrink-0" />
-          <span>Open FL Bridge</span>
+          <span>Open VST3</span>
         </button>
       </div>
     </div>

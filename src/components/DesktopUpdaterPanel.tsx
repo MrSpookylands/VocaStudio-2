@@ -16,7 +16,7 @@ import type { DesktopUpdateStateSnapshot } from '../../shared/updateTypes';
 import { APP_VERSION } from '../data/patchNotes';
 
 interface DesktopUpdaterPanelProps {
-  onOpenFLBridge: () => void;
+  onOpenVst3: () => void;
   onNotify: (msg: string) => void;
 }
 
@@ -29,7 +29,7 @@ function formatBytes(bytes: number | null | undefined): string {
 }
 
 export function DesktopUpdaterPanel({
-  onOpenFLBridge,
+  onOpenVst3,
   onNotify,
 }: DesktopUpdaterPanelProps) {
   const [updater, setUpdater] = useState<DesktopUpdateStateSnapshot | null>(null);
@@ -401,21 +401,21 @@ export function DesktopUpdaterPanel({
         )}
       </div>
 
-      {/* FL Studio Side-by-Side */}
+      {/* VST3 Plugin Integration */}
       <div className="pt-2 border-t border-[#242D3D] space-y-2.5">
         <div className="text-xs font-semibold text-[#F1F5F9]">
-          FL Studio Side-by-Side
+          VST3 Plugin Integration
         </div>
         <p className="text-[11px] text-[#94A3B8] leading-relaxed">
-          Keep VocaStudio.exe open next to FL Studio and save Piano Roll scripts directly to your FL Studio scripts folder, or toggle the opt-in Local Host inside FL Bridge.
+          Export standard Steinberg .vstpreset arrangements for VocaStudio.vst3 inside FL Studio, Synthesizer V, and other VST3 hosts with zero localhost ports.
         </p>
         <button
           type="button"
-          onClick={onOpenFLBridge}
+          onClick={onOpenVst3}
           className="w-full py-2 px-3 rounded-md bg-[#161C28] border border-[#242D3D] hover:border-[#38BDF8] text-xs font-semibold text-[#F1F5F9] flex items-center justify-center gap-2 transition-colors cursor-pointer whitespace-nowrap"
         >
           <Terminal className="w-3.5 h-3.5 text-[#F59E0B] shrink-0" />
-          <span>Open FL Bridge</span>
+          <span>Open VST3</span>
         </button>
       </div>
     </div>

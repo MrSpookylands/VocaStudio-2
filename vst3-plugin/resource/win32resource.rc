@@ -1,0 +1,31 @@
+#include <windows.h>
+#include "../source/version.h"
+
+VS_VERSION_INFO VERSIONINFO
+ FILEVERSION MAJOR_VERSION_INT,SUB_VERSION_INT,RELEASE_NUMBER_INT,BUILD_NUMBER_INT
+ PRODUCTVERSION MAJOR_VERSION_INT,SUB_VERSION_INT,RELEASE_NUMBER_INT,BUILD_NUMBER_INT
+ FILEFLAGSMASK 0x3fL
+ FILEFLAGS 0x0L
+ FILEOS VOS_NT_WINDOWS32
+ FILETYPE VFT_DLL
+ FILESUBTYPE 0x0L
+BEGIN
+  BLOCK "StringFileInfo"
+  BEGIN
+    BLOCK "040004b0"
+    BEGIN
+      VALUE "CompanyName",      stringCompanyName "\0"
+      VALUE "FileDescription",  stringFileDescription "\0"
+      VALUE "FileVersion",      FULL_VERSION_STR "\0"
+      VALUE "InternalName",     stringPluginName ".vst3\0"
+      VALUE "LegalCopyright",   stringOriginalCopyright "\0"
+      VALUE "OriginalFilename", stringPluginName ".vst3\0"
+      VALUE "ProductName",      stringPluginName "\0"
+      VALUE "ProductVersion",   VERSION_STR "\0"
+    END
+  END
+  BLOCK "VarFileInfo"
+  BEGIN
+    VALUE "Translation", 0x0400, 0x04b0
+  END
+END

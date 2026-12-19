@@ -29,7 +29,8 @@ function getFiltersForFilename(filename: string): FileDialogFilter[] {
   if (lower.endsWith('.mid')) return [{ name: 'Standard MIDI', extensions: ['mid'] }];
   if (lower.endsWith('.midi')) return [{ name: 'Clean MIDI', extensions: ['midi'] }];
   if (lower.endsWith('.pyscript')) return [{ name: 'FL Studio Piano Roll Script', extensions: ['pyscript'] }];
-  if (lower.endsWith('.html')) return [{ name: 'Fruity HTML Launcher', extensions: ['html'] }];
+  if (lower.endsWith('.vstpreset')) return [{ name: 'VST3 Preset', extensions: ['vstpreset'] }];
+  if (lower.endsWith('.zip')) return [{ name: 'ZIP Archive', extensions: ['zip'] }];
   if (lower.endsWith('.vsp')) return [{ name: 'VocaStudio Project', extensions: ['vsp'] }];
   return [{ name: 'All Files', extensions: ['*'] }];
 }

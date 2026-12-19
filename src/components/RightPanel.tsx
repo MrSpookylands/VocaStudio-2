@@ -18,7 +18,10 @@ import type {
 } from '../types/studio';
 import { OPENUTAU_MODES, SYNTH_PROFILES } from '../data/synthProfiles';
 import { midiToNoteName } from '../utils/musicTheory';
-import { getPhoneticTargetSpec } from '../utils/phonetics';
+import {
+  adaptNotesForTargetSpec,
+  getPhoneticTargetSpec,
+} from '../utils/phonetics';
 import type { ActiveRightTab } from './TopBar';
 import {
   SongImportPanel,
@@ -51,7 +54,7 @@ interface RightPanelProps {
   onApplyLyricsAndPitch: (
     payload: ApplySongPitchPayload & ApplySongLyricsPayload
   ) => void;
-  onOpenFLBridge: () => void;
+  onOpenVst3: () => void;
   onNotify: (msg: string) => void;
 }
 
@@ -159,7 +162,7 @@ export function RightPanel({
   onApplyExtractedLyrics,
   onApplyExtractedPitch,
   onApplyLyricsAndPitch,
-  onOpenFLBridge,
+  onOpenVst3,
   onNotify,
 }: RightPanelProps) {
   const profile = SYNTH_PROFILES[engine];
@@ -353,9 +356,23 @@ export function RightPanel({
                     <input
                       type="text"
                       value={selectedNote.lyric}
-                      onChange={(e) =>
-                        onUpdateNote(selectedNote.id, { lyric: e.target.value })
-                      }
+                      onChange={(e) => {
+                        const nextLyric = e.target.value;
+                        if (!nextLyric.trim() || selectedNote.isBreath) {
+                          onUpdateNote(selectedNote.id, { lyric: nextLyric });
+                          return;
+                        }
+                        const adapted = adaptNotesForTargetSpec(
+                          [{ ...selectedNote, lyric: nextLyric }],
+                          phoneticSpec
+                        );
+                        const first = adapted[0];
+                        onUpdateNote(selectedNote.id, {
+                          lyric: nextLyric,
+                          phoneme: first?.phoneme || selectedNote.phoneme,
+                          language: first?.language || selectedNote.language,
+                        });
+                      }}
                       className="w-full px-2.5 py-1.5 text-xs rounded bg-[#0B0E14] border border-[#242D3D] text-[#F1F5F9] focus:outline-none focus:border-[#38BDF8]"
                     />
                   </div>
@@ -624,7 +641,7 @@ export function RightPanel({
 
         {activeTab === 'desktop-app' && (
           <DesktopBuildPanel
-            onOpenFLBridge={onOpenFLBridge}
+            onOpenVst3={onOpenVst3}
             onNotify={onNotify}
           />
         )}

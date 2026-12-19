@@ -15,7 +15,7 @@ export type DesktopMenuCommand =
   | 'save-project-as'
   | 'import-midi'
   | 'open-export'
-  | 'open-fl-bridge'
+  | 'open-vst3'
   | 'open-presets'
   | 'undo'
   | 'redo'
@@ -84,9 +84,6 @@ export interface VocaStudioDesktopAPI {
     request: DesktopOpenDialogRequest
   ) => Promise<DesktopOpenDialogResult>;
   consumePendingOpenProject: () => Promise<DesktopOpenedProjectPayload | null>;
-  getFlServerStatus: () => Promise<FlLocalServerStatus>;
-  startFlServer: () => Promise<FlLocalServerStatus>;
-  stopFlServer: () => Promise<FlLocalServerStatus>;
   getUpdaterState: () => Promise<DesktopUpdateStateSnapshot>;
   checkForUpdates: (silent?: boolean) => Promise<DesktopUpdateStateSnapshot>;
   downloadUpdate: () => Promise<DesktopUpdateStateSnapshot>;
@@ -101,13 +98,6 @@ export interface VocaStudioDesktopAPI {
   onOpenProjectFromOS: (
     cb: (payload: DesktopOpenedProjectPayload) => void
   ) => () => void;
-}
-
-export interface FlLocalServerStatus {
-  running: boolean;
-  url: string | null;
-  port: number | null;
-  error?: string;
 }
 
 declare global {

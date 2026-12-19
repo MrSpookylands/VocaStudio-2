@@ -9,6 +9,8 @@ export interface ResolvedSongPayload {
   artist: string;
   album?: string;
   durationSec?: number;
+  bpm?: number;
+  timeSignature?: '4/4' | '3/4' | '6/8';
   syncedLyrics: string | null;
   plainLyrics: string | null;
   lrcLines: Array<{ startSec: number; endSec: number; text: string }>;
@@ -24,7 +26,7 @@ export interface ResolvedSongPayload {
 const REQUEST_TIMEOUT_MS = 8500;
 const MAX_METADATA_BYTES = 1024 * 1024 * 1.5; // 1.5 MB HTML/JSON cap
 const MAX_AUDIO_PROXY_BYTES = 15 * 1024 * 1024; // 15 MB audio stream cap
-const USER_AGENT = 'VocaStudio/1.7.0 (+https://vocastudio.app)';
+const USER_AGENT = 'VocaStudio/1.7.3 (+https://vocastudio.app)';
 
 const AUDIO_EXTENSIONS = /\.(mp3|wav|ogg|oga|flac|m4a|aac|opus|webm)(\?.*)?$/i;
 const LRC_EXTENSION = /\.lrc(\?.*)?$/i;
@@ -577,7 +579,19 @@ async function lookupCatalogPreview(
   artist: string,
   deezerId?: string,
   itunesId?: string
-): Promise<{ previewUrl: string | null; durationSec?: number; album?: string; foundTitle?: string; foundArtist?: string }> {
+): Promise<{
+  previewUrl: string | null;
+  durationSec?: number;
+  bpm?: number;
+  album?: string;
+  foundTitle?: string;
+  foundArtist?: string;
+}> {
+  const sanitizeBpm = (raw: unknown): number | undefined => {
+    const n = typeof raw === 'number' ? Math.round(raw) : Number.NaN;
+    return Number.isFinite(n) && n >= 45 && n <= 240 ? n : undefined;
+  };
+
   if (deezerId) {
     try {
       const res = await safeFetchText(`https://api.deezer.com/track/${encodeURIComponent(deezerId)}`);
@@ -587,6 +601,7 @@ async function lookupCatalogPreview(
           return {
             previewUrl: d.preview || null,
             durationSec: typeof d.duration === 'number' ? d.duration : undefined,
+            bpm: sanitizeBpm(d.bpm),
             album: d.album?.title || undefined,
             foundTitle: d.title || undefined,
             foundArtist: d.artist?.name || undefined,
@@ -627,9 +642,24 @@ async function lookupCatalogPreview(
         const data = JSON.parse(res.text);
         const item = Array.isArray(data?.data) ? data.data.find((t: any) => Boolean(t.preview)) : null;
         if (item) {
+          let bpm: number | undefined;
+          if (item.id) {
+            try {
+              const detailRes = await safeFetchText(
+                `https://api.deezer.com/track/${encodeURIComponent(String(item.id))}`
+              );
+              if (detailRes.ok) {
+                const detail = JSON.parse(detailRes.text);
+                bpm = sanitizeBpm(detail?.bpm);
+              }
+            } catch {
+              // BPM is optional enrichment
+            }
+          }
           return {
             previewUrl: item.preview || null,
             durationSec: typeof item.duration === 'number' ? item.duration : undefined,
+            bpm,
             album: item.album?.title || undefined,
             foundTitle: item.title || undefined,
             foundArtist: item.artist?.name || undefined,
@@ -956,6 +986,7 @@ export async function resolveSongLinkOrQuery(params: {
     artist: finalArtist,
     album: lrc.album || catalogPreview.album || album,
     durationSec: finalDuration,
+    bpm: catalogPreview.bpm,
     syncedLyrics: lrc.syncedLyrics,
     plainLyrics: lrc.plainLyrics,
     lrcLines: parseLrcLinesServer(lrc.syncedLyrics, finalDuration),

@@ -15,7 +15,7 @@ interface TopBarProps {
   isPatchNotesOpen: boolean;
   onOpenPatchNotes: () => void;
   onOpenPresets: () => void;
-  onOpenFLBridge: () => void;
+  onOpenVst3: () => void;
   onOpenExport: () => void;
   hasDesktopUpdate?: boolean;
   engine: SynthEngine;
@@ -27,7 +27,7 @@ export function TopBar({
   isPatchNotesOpen,
   onOpenPatchNotes,
   onOpenPresets,
-  onOpenFLBridge,
+  onOpenVst3,
   onOpenExport,
   hasDesktopUpdate = false,
   engine,
@@ -132,10 +132,10 @@ export function TopBar({
         </button>
         <button
           type="button"
-          onClick={onOpenFLBridge}
+          onClick={onOpenVst3}
           className="text-[#94A3B8] hover:text-[#F1F5F9] border-b-2 border-transparent py-1 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
         >
-          FL Bridge
+          VST3
         </button>
       </nav>
 

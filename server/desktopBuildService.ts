@@ -96,9 +96,9 @@ function readPackageVersion(): string {
     const parsed = JSON.parse(raw) as { version?: string };
     return typeof parsed.version === 'string' && parsed.version.trim()
       ? parsed.version.trim()
-      : '1.7.1';
+      : '1.7.3';
   } catch {
-    return '1.7.1';
+    return '1.7.3';
   }
 }
 
@@ -177,25 +177,26 @@ function buildWindowsReadme(version: string): string {
     '   If Windows SmartScreen appears for an unsigned indie app,',
     '   click "More info" -> "Run anyway".',
     '',
-    'RUNNING SIDE-BY-SIDE WITH FL STUDIO',
-    'VocaStudio.exe is built to run cleanly alongside FL Studio:',
+    'RUNNING SIDE-BY-SIDE WITH FL STUDIO & SYNTHESIZER V',
+    'VocaStudio.exe is built to run cleanly alongside any DAW:',
     '- Opens zero localhost ports (no firewall prompts or port conflicts).',
     '- Uses shared-mode audio preview (does not lock ASIO drivers).',
-    '- Saves and opens .vsp projects and synth exports via native Windows dialogs.',
+    '- Saves and opens .vsp projects, .vstpreset files, and synth exports via native Windows dialogs.',
     '',
-    'SEND NOTES INTO FL STUDIO PIANO ROLL (.pyscript)',
-    '1. Click "FL Bridge" in the VocaStudio top bar.',
-    '2. Save the .pyscript file into:',
-    '   Documents\\Image-Line\\FL Studio\\Settings\\Piano roll scripts\\',
-    '3. In FL Studio 21.1+, open a vocal channel Piano Roll and choose:',
-    '   Tools -> Scripts -> your exported script name.',
+    'VST3 PLUGIN INTEGRATION (VocaStudio.vst3)',
+    '1. Click "VST3" in the VocaStudio top bar.',
+    '2. Export a Steinberg .vstpreset arrangement for your project.',
+    '3. Copy VocaStudio.vst3 into C:\\Program Files\\Common Files\\VST3\\',
+    '   and rescan plugins in FL Studio or your VST3 host.',
+    '4. Load the .vstpreset in VocaStudio.vst3 to drive MIDI notes directly into',
+    '   FL Studio instruments or Synthesizer V Studio Plugin.',
     '',
     'OTHER SUPPORTED WORKFLOWS',
     '- Standard MIDI (.mid) with lyrics & pitch bends, or clean .midi.',
     '- Synthesizer V (.svp), OpenUTAU (.ustx), Vocaloid 5-7 (.vpr),',
     '  and Vocaloid 4 / Piapro Studio (.vsqx).',
+    '- Optional FL Studio 21.1+ Piano Roll .pyscript helper inside the VST3 tab.',
     '- Native .vsp project files (Ctrl+O to open, Ctrl+S to save).',
-    '- To dock inside Fruity HTML NoteBook, point it to your VocaStudio web URL.',
     '',
   ].join('\r\n');
 }

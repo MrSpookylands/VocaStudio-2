@@ -10,7 +10,17 @@ import {
   getPhoneticTargetSpec,
   isValidSynthVPhoneme,
   isValidYamahaXSampa,
+  KANA_TO_ROMAJI,
+  kanaRomajiToSynthVPhonemes,
+  splitJapaneseWordIntoKanaMoras,
 } from './phonetics';
+import {
+  VST3_MAX_STATE_JSON_BYTES,
+  VST3_PROCESSOR_CLASS_ID,
+  VST3_STATE_FORMAT_VERSION,
+  VST3_STATE_MAGIC,
+  type Vst3StatePayload,
+} from '../../shared/vst3Constants';
 
 function slugify(title: string): string {
   return (
@@ -364,20 +374,61 @@ export function buildSynthesizerVJson(project: ArrangementProject): string {
     (a, b) => a.startBeat - b.startBeat
   );
 
-  const svpNotes = sortedNotes.map((n) => {
+  const resolveSynthVPhoneme = (note: VocalNote, isJpNote: boolean): string => {
+    if (note.isBreath) return '';
+    if (isJpNote) {
+      if (isValidSynthVPhoneme(note.phoneme, 'jp')) {
+        return note.phoneme.trim();
+      }
+      const moras = splitJapaneseWordIntoKanaMoras(note.lyric);
+      const romajiPhones = moras
+        .map((k) => kanaRomajiToSynthVPhonemes(KANA_TO_ROMAJI[k] || k))
+        .filter((p) => p && isValidSynthVPhoneme(p, 'jp'));
+      return romajiPhones.length > 0 ? romajiPhones.join(' ') : 'a';
+    }
+
+    if (isValidSynthVPhoneme(note.phoneme, 'en')) {
+      return note.phoneme.trim();
+    }
+    const adapted = adaptNotesForTargetSpec([note], svEnSpec);
+    for (const cand of adapted) {
+      if (isValidSynthVPhoneme(cand.phoneme, 'en')) {
+        return cand.phoneme.trim();
+      }
+    }
+    return 'l aa';
+  };
+
+  const minSvpDur = Math.round(0.04 * BL_PER_BEAT);
+  let prevSvpEnd = 0;
+  const svpNotes = sortedNotes.map((n, idx) => {
     const isJpNote = !n.isBreath && n.language === 'jp';
+    const rawOnset = Math.round(Math.max(0, n.startBeat) * BL_PER_BEAT);
+    const onset = idx > 0 && rawOnset < prevSvpEnd ? prevSvpEnd : rawOnset;
+    const rawDuration = Math.round(Math.max(0.06, n.durationBeats) * BL_PER_BEAT);
+    const nextNote = sortedNotes[idx + 1];
+    const nextRawOnset = nextNote
+      ? Math.round(Math.max(0, nextNote.startBeat) * BL_PER_BEAT)
+      : null;
+    // Prevent overlapping singing notes on the same track, which can cause Synth V pops
+    const maxSafeDur =
+      nextRawOnset !== null && nextRawOnset > onset
+        ? nextRawOnset - onset
+        : rawDuration;
+    const duration = Math.max(minSvpDur, Math.min(rawDuration, maxSafeDur));
+    prevSvpEnd = onset + duration;
+    const vibSemitones = clamp(
+      Number(((n.vibrato.depthCents || 0) / 100).toFixed(4)),
+      0,
+      1.0
+    );
+
     const noteBase: Record<string, unknown> = {
       musicalType: 'singing',
-      onset: Math.round(Math.max(0, n.startBeat) * BL_PER_BEAT),
-      duration: Math.round(Math.max(0.06, n.durationBeats) * BL_PER_BEAT),
+      onset,
+      duration,
       lyrics: n.isBreath ? 'br' : n.lyric,
-      // Leave Japanese & breath phonemes empty so SynthV's native G2P synthesizes
-      // cleanly across every installed Japanese and cross-lingual voicebank
-      phonemes: n.isBreath || isJpNote
-        ? ''
-        : isValidSynthVPhoneme(n.phoneme, 'en')
-        ? n.phoneme
-        : '',
+      phonemes: resolveSynthVPhoneme(n, isJpNote),
       pitch: clamp(Math.round(n.midiPitch), 0, 127),
       detune: 0,
       attributes: {
@@ -385,8 +436,9 @@ export function buildSynthesizerVJson(project: ArrangementProject): string {
         tF0Right: 0.07,
         dF0Left: 0.15,
         dF0Right: 0.15,
-        dF0VbrMod: Number((n.vibrato.depthCents / 100).toFixed(4)),
-        fF0Vbr: n.vibrato.rateHz,
+        dF0Vbr: vibSemitones,
+        dF0VbrMod: 1,
+        fF0Vbr: clamp(n.vibrato.rateHz || 5.5, 1, 10),
         tF0VbrStart: Math.max(
           0,
           Number(
@@ -409,7 +461,15 @@ export function buildSynthesizerVJson(project: ArrangementProject): string {
     return noteBase;
   });
 
-  const mapPoints = (paramKey: string, fallback = 0) => {
+  // Synth V .svp expects tension/breathiness in [-1, 1] (hard max ±2), NOT -100..100 %,
+  // loudness in dB, pitchDelta & toneShift in cents. Use linear mode to prevent cubic overshoot spikes.
+  const mapPoints = (
+    paramKey: string,
+    fallback: number,
+    scale: number,
+    minOut: number,
+    maxOut: number
+  ) => {
     const lane = project.lanes.find((l) => l.paramKey === paramKey);
     if (!lane || lane.points.length === 0) return [0, fallback];
     const sorted = [...lane.points]
@@ -419,7 +479,7 @@ export function buildSynthesizerVJson(project: ArrangementProject): string {
     const deduped: Array<{ beatTick: number; value: number }> = [];
     for (const pt of sorted) {
       const beatTick = Math.round(Math.max(0, pt.beat) * BL_PER_BEAT);
-      const val = Number(pt.value.toFixed(3));
+      const val = Number(clamp(pt.value * scale, minOut, maxOut).toFixed(4));
       if (deduped.length > 0 && deduped[deduped.length - 1].beatTick === beatTick) {
         deduped[deduped.length - 1].value = val;
       } else {
@@ -463,15 +523,30 @@ export function buildSynthesizerVJson(project: ArrangementProject): string {
           name: 'main',
           uuid: 'vocastudio-main-group',
           parameters: {
-            pitchDelta: { mode: 'cubic', points: mapPoints('pitchDeviation', 0) },
-            vibratoEnv: { mode: 'cubic', points: [0, 1] },
-            loudness: { mode: 'cubic', points: mapPoints('loudness', 0) },
-            tension: { mode: 'cubic', points: mapPoints('tension', 0) },
-            breathiness: { mode: 'cubic', points: mapPoints('breathiness', 0) },
+            pitchDelta: {
+              mode: 'linear',
+              points: mapPoints('pitchDeviation', 0, 1, -400, 400),
+            },
+            vibratoEnv: { mode: 'linear', points: [0, 1] },
+            loudness: {
+              mode: 'linear',
+              points: mapPoints('loudness', 0, 1, -12, 6),
+            },
+            tension: {
+              mode: 'linear',
+              points: mapPoints('tension', 0, 0.01, -0.85, 0.85),
+            },
+            breathiness: {
+              mode: 'linear',
+              points: mapPoints('breathiness', 0, 0.01, -0.85, 0.85),
+            },
             // SynthV voicing ranges 0.0 (silent/unvoiced) to 1.0 (fully voiced)
-            voicing: { mode: 'cubic', points: [0, 1] },
-            gender: { mode: 'cubic', points: [0, 0] },
-            toneShift: { mode: 'cubic', points: mapPoints('toneShift', 0) },
+            voicing: { mode: 'linear', points: [0, 1] },
+            gender: { mode: 'linear', points: [0, 0] },
+            toneShift: {
+              mode: 'linear',
+              points: mapPoints('toneShift', 0, 1, -600, 600),
+            },
           },
           notes: svpNotes,
         },
@@ -536,14 +611,14 @@ function mapLaneToOpenUtauCurve(
   }
   if (key === 'tenc') return { abbr: 'tenc', value: clamp(Math.round(value), -100, 100) };
   if (key === 'tension') {
-    return { abbr: 'tenc', value: clamp(Math.round(value * 100), -100, 100) };
+    return { abbr: 'tenc', value: clamp(Math.round(value), -100, 100) };
   }
   if (key === 'cle' || key === 'clearness') {
     return { abbr: 'tenc', value: clamp(Math.round(value - 64), -100, 100) };
   }
   if (key === 'brec') return { abbr: 'brec', value: clamp(Math.round(value), -100, 100) };
   if (key === 'breathiness') {
-    return { abbr: 'brec', value: clamp(Math.round(value * 100), -100, 100) };
+    return { abbr: 'brec', value: clamp(Math.round(value), -100, 100) };
   }
   if (key === 'bre') {
     return { abbr: 'brec', value: clamp(Math.round(value - 64), -100, 100) };
@@ -1156,8 +1231,11 @@ function mapLaneToVprController(
       value: clamp(Math.round((value / 400) * 8191), -8192, 8191),
     };
   }
-  if (key === 'air' || key === 'mouthopening' || key === 'ope') {
+  if (key === 'air' || key === 'ope') {
     return { name: 'Air', value: clamp(Math.round(value), 0, 127) };
+  }
+  if (key === 'mouthopening') {
+    return { name: 'Air', value: clamp(Math.round(64 + value * 0.63), 0, 127) };
   }
   if (key === 'exciter') {
     return { name: 'Exciter', value: clamp(Math.round(value), -64, 63) };
@@ -1168,11 +1246,17 @@ function mapLaneToVprController(
   if (key === 'formant') {
     return { name: 'Formant', value: clamp(Math.round(value), -64, 63) };
   }
-  if (key === 'bre' || key === 'brec' || key === 'breathiness') {
+  if (key === 'bre') {
     return { name: 'Breathiness', value: clamp(Math.round(value), 0, 127) };
   }
-  if (key === 'cle' || key === 'clearness' || key === 'tenc' || key === 'tension') {
+  if (key === 'brec' || key === 'breathiness') {
+    return { name: 'Breathiness', value: clamp(Math.round(64 + value * 0.63), 0, 127) };
+  }
+  if (key === 'cle' || key === 'clearness') {
     return { name: 'Clearness', value: clamp(Math.round(value), 0, 127) };
+  }
+  if (key === 'tenc' || key === 'tension') {
+    return { name: 'Clearness', value: clamp(Math.round(64 + value * 0.63), 0, 127) };
   }
   return { name: 'Dynamics', value: clamp(Math.round(value), 0, 127) };
 }
@@ -1293,33 +1377,49 @@ export async function buildVocaloidVprBlob(
                   : 'VOCALOID6_STANDARD_VOICE'),
               langID,
             },
-            notes: sungNotes.map((n) => ({
-              pos: Math.max(0, Math.round(n.startBeat * PPQ)),
-              duration: Math.max(60, Math.round(n.durationBeats * PPQ)),
-              number: clamp(Math.round(n.midiPitch), 0, 127),
-              velocity: clamp(Math.round(n.velocity), 1, 127),
-              lyric: n.lyric || 'a',
-              phoneme: n.phoneme || 'a',
-              langID: n.language === 'jp' ? 0 : 1,
-              isProtected: false,
-              singingSkill: {
-                duration: 150,
-                weight: { pre: 64, post: 64 },
-              },
-              vibrato: {
-                type: n.vibrato.depthCents > 0 ? 1 : 0,
-                duration:
-                  n.vibrato.depthCents > 0
-                    ? clamp(
-                        Math.round((1 - n.vibrato.onsetRatio) * 100),
-                        10,
-                        100
-                      )
-                    : 0,
-                depth: clamp(Math.round(n.vibrato.depthCents), 0, 100),
-                rate: clamp(Math.round(n.vibrato.rateHz * 10), 30, 80),
-              },
-            })),
+            notes: (() => {
+              let prevEnd = 0;
+              return sungNotes.map((n, idx) => {
+                const rawPos = Math.max(0, Math.round(n.startBeat * PPQ));
+                const pos = idx > 0 && rawPos < prevEnd ? prevEnd : rawPos;
+                const rawDur = Math.max(60, Math.round(n.durationBeats * PPQ));
+                const next = sungNotes[idx + 1];
+                const nextPos = next
+                  ? Math.max(0, Math.round(next.startBeat * PPQ))
+                  : null;
+                const maxSafe =
+                  nextPos !== null && nextPos > pos ? nextPos - pos : rawDur;
+                const duration = Math.max(30, Math.min(rawDur, maxSafe));
+                prevEnd = pos + duration;
+                return {
+                  pos,
+                  duration,
+                  number: clamp(Math.round(n.midiPitch), 0, 127),
+                  velocity: clamp(Math.round(n.velocity), 1, 127),
+                  lyric: n.lyric || 'a',
+                  phoneme: (n.phoneme || '').trim() || 'a',
+                  langID: n.language === 'jp' ? 0 : 1,
+                  isProtected: false,
+                  singingSkill: {
+                    duration: 150,
+                    weight: { pre: 64, post: 64 },
+                  },
+                  vibrato: {
+                    type: n.vibrato.depthCents > 0 ? 1 : 0,
+                    duration:
+                      n.vibrato.depthCents > 0
+                        ? clamp(
+                            Math.round((1 - n.vibrato.onsetRatio) * 100),
+                            10,
+                            100
+                          )
+                        : 0,
+                    depth: clamp(Math.round(n.vibrato.depthCents), 0, 100),
+                    rate: clamp(Math.round(n.vibrato.rateHz * 10), 30, 80),
+                  },
+                };
+              });
+            })(),
             controllers,
           },
         ],
@@ -1333,64 +1433,159 @@ export async function buildVocaloidVprBlob(
 }
 
 /* ============================================================================
- * 7. FL Studio Fruity HTML NoteBook Native Embed Launcher (.html)
+ * 7. Steinberg VST3 Preset Exporter (.vstpreset) — Zero-Localhost Plugin Bridge
+ *    Matches vst3-plugin/source/plugin_ids.h & vsp_state.cpp byte-for-byte.
  * ========================================================================== */
-function escapeHtmlAttr(str: string): string {
-  return str
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&#39;');
+function writeUint32LE(view: DataView, offset: number, value: number): void {
+  view.setUint32(offset, value >>> 0, true);
 }
 
-function normalizeHttpUrl(rawUrl: string): string {
-  const trimmed = rawUrl.trim();
-  let parsed: URL;
-  try {
-    parsed = new URL(trimmed);
-  } catch {
-    throw new Error('Enter a valid http:// or https:// URL for the FL Studio launcher.');
-  }
-  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-    throw new Error('FL Studio launcher URL must start with http:// or https://.');
-  }
-  return parsed.toString();
+function writeInt64LE(view: DataView, offset: number, value: number): void {
+  const big = BigInt(Math.trunc(value));
+  view.setBigInt64(offset, big, true);
 }
 
-export function buildFruityHtmlLauncher(appUrl: string): string {
-  const normalizedUrl = normalizeHttpUrl(appUrl);
-  const safeAttrUrl = escapeHtmlAttr(normalizedUrl);
-  const safeJsUrl = JSON.stringify(normalizedUrl).replace(/</g, '\\u003c');
-  return `<!doctype html>
-<html lang="en">
-<head>
-  <meta charset="UTF-8" />
-  <meta http-equiv="refresh" content="0; url=${safeAttrUrl}" />
-  <title>VocaStudio FL Studio Bridge</title>
-  <style>
-    body { background: #0b0e14; color: #f1f5f9; font-family: system-ui, sans-serif; display: grid; place-items: center; min-height: 100vh; margin: 0; padding: 24px; box-sizing: border-box; }
-    .card { max-width: 460px; background: #111620; border: 1px solid #242d3d; border-radius: 8px; padding: 20px; line-height: 1.5; }
-    h1 { font-size: 16px; margin: 0 0 8px; }
-    p { font-size: 13px; color: #94a3b8; margin: 8px 0; }
-    code { color: #e2e8f0; background: #0b0e14; padding: 2px 6px; border-radius: 4px; word-break: break-all; }
-    a { color: #38bdf8; }
-  </style>
-</head>
-<body>
-  <div class="card">
-    <h1>Opening VocaStudio inside FL Studio...</h1>
-    <p>Target: <code>${safeAttrUrl}</code></p>
-    <p><a href="${safeAttrUrl}">Click here if not redirected automatically</a></p>
-    <p>If this fails to connect, open VocaStudio Desktop → <strong>FL Bridge</strong> and click <strong>Start Local Host</strong>, or use the <code>.pyscript</code> / MIDI export directly inside FL Studio.</p>
-  </div>
-  <script>
-    setTimeout(function () {
-      try { window.location.replace(${safeJsUrl}); } catch (e) {}
-    }, 150);
-  </script>
-</body>
-</html>`;
+function writeAscii(bytes: Uint8Array, offset: number, text: string): void {
+  for (let i = 0; i < text.length; i++) {
+    bytes[offset + i] = text.charCodeAt(i) & 0x7f;
+  }
+}
+
+export function buildVst3StatePayload(
+  project: ArrangementProject,
+  options?: {
+    previewAudioEnabled?: boolean;
+    loopArrangement?: boolean;
+    tempoSync?: boolean;
+    transposeSemitones?: number;
+  }
+): Vst3StatePayload {
+  const vb = resolveVoicebank(project.engine, project.voicebankId);
+  const { numer } = getTimeSignatureParts(project.timeSignature);
+  const beatsPerBar = project.timeSignature === '6/8' ? 3 : numer;
+  const maxBeat = project.notes.reduce(
+    (max, n) => Math.max(max, (n.startBeat || 0) + (n.durationBeats || 0)),
+    0
+  );
+  const loopBars = Math.max(
+    1,
+    Math.min(64, Math.ceil(Math.max(beatsPerBar, maxBeat) / beatsPerBar))
+  );
+
+  const notes = [...project.notes]
+    .sort((a, b) => a.startBeat - b.startBeat)
+    .map((n) => ({
+      lyric: n.lyric || '',
+      phoneme: (n.phoneme || '').trim(),
+      language: n.language === 'jp' ? ('jp' as const) : ('en' as const),
+      startBeat: Number.isFinite(n.startBeat) ? Math.max(0, n.startBeat) : 0,
+      durationBeats: Number.isFinite(n.durationBeats)
+        ? Math.max(0.02, n.durationBeats)
+        : 0.5,
+      midiPitch: clamp(Math.round(n.midiPitch || 60), 0, 127),
+      velocity: clamp(Math.round(n.velocity || 96), 1, 127),
+      isBreath: Boolean(n.isBreath),
+      vibratoDepthCents: clamp(n.vibrato?.depthCents ?? 20, 0, 150),
+      vibratoRateHz: clamp(n.vibrato?.rateHz ?? 5.5, 1, 12),
+      vibratoOnsetRatio: clamp(n.vibrato?.onsetRatio ?? 0.4, 0, 1),
+    }));
+
+  const lanes = (project.lanes || []).map((lane) => ({
+    paramKey: lane.paramKey,
+    points: (lane.points || []).map((pt) => ({
+      beat: Number.isFinite(pt.beat) ? Math.max(0, pt.beat) : 0,
+      value: Number.isFinite(pt.value) ? clamp(pt.value, -1000, 1000) : 0,
+    })),
+  }));
+
+  const safeBpm = clamp(project.bpm || 120, 40, 240);
+
+  return {
+    format: 'vocastudio-vst3-state',
+    version: VST3_STATE_FORMAT_VERSION,
+    title: project.title || 'Untitled Arrangement',
+    bpm: safeBpm,
+    timeSignature: project.timeSignature || '4/4',
+    musicalKey: project.musicalKey || 'C Major',
+    engine: project.engine,
+    voicebankName: vb?.name || '',
+    notes,
+    lanes,
+    params: {
+      previewAudioEnabled: options?.previewAudioEnabled ?? true,
+      masterGain: 0.65,
+      transposeSemitones: clamp(Math.round(options?.transposeSemitones ?? 0), -24, 24),
+      tension: 0,
+      breathiness: 0,
+      mouthOpening: 0,
+      vibratoDepth: 100,
+      tempoSync: options?.tempoSync ?? true,
+      internalBpm: safeBpm,
+      loopArrangement: options?.loopArrangement ?? true,
+      loopBars,
+    },
+  };
+}
+
+export function buildVst3PresetBytes(
+  project: ArrangementProject,
+  options?: {
+    previewAudioEnabled?: boolean;
+    loopArrangement?: boolean;
+    tempoSync?: boolean;
+    transposeSemitones?: number;
+  }
+): Uint8Array {
+  const payload = buildVst3StatePayload(project, options);
+  const encoder = new TextEncoder();
+  const jsonBytes = encoder.encode(JSON.stringify(payload));
+  if (jsonBytes.byteLength > VST3_MAX_STATE_JSON_BYTES) {
+    throw new Error('Arrangement exceeds the 8 MB VST3 preset size limit.');
+  }
+
+  // Comp chunk payload: 'VSP1' (4) + uint32 version (4) + uint32 jsonLen (4) + JSON
+  const compSize = 12 + jsonBytes.byteLength;
+  const headerSize = 48; // 'VST3'(4) + version(4) + classId(32) + listOffset(8)
+  const listOffset = headerSize + compSize;
+  const listSize = 8 + 20; // 'LIST'(4) + count(4) + 1 * ('Comp'(4) + offset(8) + size(8))
+  const totalSize = listOffset + listSize;
+
+  const out = new Uint8Array(totalSize);
+  const view = new DataView(out.buffer);
+
+  // Steinberg .vstpreset header
+  writeAscii(out, 0, 'VST3');
+  writeUint32LE(view, 4, 1);
+  writeAscii(out, 8, VST3_PROCESSOR_CLASS_ID);
+  writeInt64LE(view, 40, listOffset);
+
+  // Comp chunk (VSP1)
+  writeAscii(out, headerSize, VST3_STATE_MAGIC);
+  writeUint32LE(view, headerSize + 4, VST3_STATE_FORMAT_VERSION);
+  writeUint32LE(view, headerSize + 8, jsonBytes.byteLength);
+  out.set(jsonBytes, headerSize + 12);
+
+  // LIST chunk directory
+  writeAscii(out, listOffset, 'LIST');
+  writeUint32LE(view, listOffset + 4, 1);
+  writeAscii(out, listOffset + 8, 'Comp');
+  writeInt64LE(view, listOffset + 12, headerSize);
+  writeInt64LE(view, listOffset + 20, compSize);
+
+  return out;
+}
+
+export function buildVst3PresetBlob(
+  project: ArrangementProject,
+  options?: {
+    previewAudioEnabled?: boolean;
+    loopArrangement?: boolean;
+    tempoSync?: boolean;
+    transposeSemitones?: number;
+  }
+): Blob {
+  const bytes = buildVst3PresetBytes(project, options);
+  return new Blob([bytes.slice().buffer], { type: 'application/octet-stream' });
 }
 
 export function getExportFileName(

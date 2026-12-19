@@ -413,6 +413,19 @@ export function placeVocalArrangement(options: PlacementOptions): {
             ...pitchStream[g],
             startBeat: pitchStream[g].startBeat + s * subDur,
             durationBeats: subDur,
+            // Avoid copying the entire held-note pitch bend onto every subdivided syllable
+            pitchPoints:
+              count === 1
+                ? pitchStream[g].pitchPoints
+                : [
+                    { offsetRatio: 0, cents: s === 0 ? -12 : 0 },
+                    { offsetRatio: 0.35, cents: 0 },
+                    { offsetRatio: 1, cents: 0 },
+                  ],
+            vibrato:
+              s === count - 1
+                ? pitchStream[g].vibrato
+                : { ...pitchStream[g].vibrato, depthCents: 0 },
           });
         }
       }
@@ -423,20 +436,30 @@ export function placeVocalArrangement(options: PlacementOptions): {
       const slot = slots[i];
       const prev = placedNotes[placedNotes.length - 1];
 
+      let startBeat = Math.max(0, slot.startBeat);
+      if (prev && !prev.isBreath && prev.startBeat + prev.durationBeats > startBeat) {
+        const maxPrevDur = startBeat - prev.startBeat;
+        if (maxPrevDur >= 0.14) {
+          prev.durationBeats = Number(maxPrevDur.toFixed(3));
+        } else {
+          startBeat = Number((prev.startBeat + prev.durationBeats).toFixed(3));
+        }
+      }
+
       if (
         prev &&
         breathRule !== 'off' &&
         (tok.isLineStart || breathRule === 'minimal') &&
-        slot.startBeat - (prev.startBeat + prev.durationBeats) >= 0.42
+        startBeat - (prev.startBeat + prev.durationBeats) >= 0.42
       ) {
         const brDur = Math.min(
           0.42,
-          slot.startBeat - (prev.startBeat + prev.durationBeats)
+          startBeat - (prev.startBeat + prev.durationBeats)
         );
         placedNotes.push(
           createBreathNote(
             `note-${baseTs}-br-${placedNotes.length}`,
-            slot.startBeat - brDur,
+            startBeat - brDur,
             brDur,
             prev.midiPitch,
             tok.language
@@ -448,13 +471,23 @@ export function placeVocalArrangement(options: PlacementOptions): {
         ? Math.max(40, Math.min(88, Math.round(slot.midiPitch)))
         : foldPitchToRange(slot.midiPitch, vb.minMidi, vb.maxMidi);
       const dur = clampDurForVoicebank(slot.durationBeats);
+      const cleanPitchPoints: PitchPoint[] =
+        slot.pitchPoints && slot.pitchPoints.length >= 2
+          ? slot.pitchPoints.map((pt) => ({
+              offsetRatio: Math.max(0, Math.min(1, pt.offsetRatio)),
+              cents: Math.round(Math.max(-65, Math.min(65, pt.cents))),
+            }))
+          : [
+              { offsetRatio: 0, cents: 0 },
+              { offsetRatio: 1, cents: 0 },
+            ];
 
       placedNotes.push({
         id: `note-${baseTs}-${placedNotes.length}`,
         lyric: tok.lyric,
         phoneme: tok.phoneme,
         language: tok.language,
-        startBeat: Number(Math.max(0, slot.startBeat).toFixed(3)),
+        startBeat: Number(startBeat.toFixed(3)),
         durationBeats: dur,
         midiPitch: safePitch,
         velocity: Math.min(127, Math.max(45, Math.round(slot.velocity))),
@@ -462,7 +495,7 @@ export function placeVocalArrangement(options: PlacementOptions): {
         onsetOffsetMs: tok.onsetOffsetMs,
         transitionStyle: tok.isLineStart ? 'scoop' : 'legato',
         vibrato: slot.vibrato,
-        pitchPoints: slot.pitchPoints,
+        pitchPoints: cleanPitchPoints,
         evecTag: 'Normal',
         expressionHint: `${tok.sourceWord} -> ${tok.lyric} [${tok.phoneme}] · Song Pitch Copy`,
       });

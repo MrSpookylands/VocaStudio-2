@@ -112,25 +112,25 @@ function buildWindowsReadme(version) {
     '- Compatible releases install as a small app.asar patch; runtime upgrades',
     '  fall back automatically to the full Windows zip package.',
     '',
-    'RUNNING SIDE-BY-SIDE WITH FL STUDIO',
-    '- Opens zero localhost ports by default (optional loopback-only toggle in FL Bridge).',
+    'RUNNING SIDE-BY-SIDE WITH FL STUDIO & SYNTHESIZER V',
+    '- Opens zero localhost ports (no firewall prompts or port conflicts).',
     '- Uses shared-mode audio preview (does not lock ASIO drivers).',
-    '- Saves and opens .vsp projects and synth exports via native Windows dialogs.',
+    '- Saves and opens .vsp projects, .vstpreset files, and synth exports via native Windows dialogs.',
     '',
-    'SEND NOTES INTO FL STUDIO PIANO ROLL (.pyscript)',
-    '1. Click "FL Bridge" in the VocaStudio top bar.',
-    '2. Save the .pyscript file into:',
-    '   Documents\\Image-Line\\FL Studio\\Settings\\Piano roll scripts\\',
-    '3. In FL Studio 21.1+, open a vocal channel Piano Roll and choose:',
-    '   Tools -> Scripts -> your exported script name.',
+    'VST3 PLUGIN INTEGRATION (VocaStudio.vst3)',
+    '1. Click "VST3" in the VocaStudio top bar.',
+    '2. Export a Steinberg .vstpreset arrangement for your project.',
+    '3. Copy VocaStudio.vst3 into C:\\Program Files\\Common Files\\VST3\\',
+    '   and rescan plugins in FL Studio or your VST3 host.',
+    '4. Load the .vstpreset in VocaStudio.vst3 to drive MIDI notes directly into',
+    '   FL Studio instruments or Synthesizer V Studio Plugin.',
     '',
     'OTHER SUPPORTED WORKFLOWS',
     '- Standard MIDI (.mid) with lyrics & pitch bends, or clean .midi.',
     '- Synthesizer V (.svp), OpenUTAU (.ustx), Vocaloid 5-7 (.vpr),',
     '  and Vocaloid 4 / Piapro Studio (.vsqx).',
+    '- Optional FL Studio 21.1+ Piano Roll .pyscript helper inside the VST3 tab.',
     '- Native .vsp project files (Ctrl+O to open, Ctrl+S to save).',
-    '- To dock inside Fruity HTML NoteBook, point it to your VocaStudio web URL',
-    '  or enable the opt-in Local Host inside the Desktop App FL Bridge modal.',
     '',
   ].join('\r\n');
 }
@@ -311,10 +311,13 @@ function main() {
     checksumLines.push(`${zipSha}  ${ZIP_FILE_NAME}`);
   }
 
-  // Include any NSIS / Portable installers present in releaseDir
+  // Include any NSIS / Portable installers and VST3 plugin archives present in releaseDir
   const entries = fs.readdirSync(opts.releaseDir).sort();
   for (const name of entries) {
-    if (!name.endsWith('.exe')) continue;
+    if (name === ZIP_FILE_NAME) continue;
+    if (!name.endsWith('.exe') && !(name.startsWith('VocaStudio-VST3-') && name.endsWith('.zip'))) {
+      continue;
+    }
     const fullPath = path.join(opts.releaseDir, name);
     if (!fs.statSync(fullPath).isFile()) continue;
     const sha = sha256File(fullPath);

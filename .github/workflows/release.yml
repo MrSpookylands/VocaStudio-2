@@ -80,6 +80,17 @@ jobs:
           CSC_IDENTITY_AUTO_DISCOVERY: 'false'
         run: |
           npx electron-builder --win portable nsis --x64
+
+      - name: Build VocaStudio.vst3 Windows x64 plugin
+        shell: pwsh
+        run: |
+          cmake -S vst3-plugin -B vst3-plugin/build-win64 -A x64 -DVOCASTUDIO_BUILD_PLUGIN=ON -DVOCASTUDIO_BUILD_TESTS=ON
+          cmake --build vst3-plugin/build-win64 --config Release --parallel
+          & "vst3-plugin/build-win64/Release/test_vsp_state.exe"
+          $bundleDir = "vst3-plugin/build-win64/VST3/Release/VocaStudio.vst3"
+          if (-not (Test-Path -LiteralPath $bundleDir)) { throw "Missing VocaStudio.vst3 bundle at $bundleDir" }
+          Compress-Archive -Path $bundleDir, "vst3-plugin/README.md" -DestinationPath "release/VocaStudio-VST3-Windows-x64.zip" -Force
+          Compress-Archive -Path "vst3-plugin/CMakeLists.txt", "vst3-plugin/README.md", "vst3-plugin/build-vst3.ps1", "vst3-plugin/build-vst3.sh", "vst3-plugin/source", "vst3-plugin/resource", "vst3-plugin/tests" -DestinationPath "release/VocaStudio-VST3-Source.zip" -Force
           node scripts/prepare-github-release.mjs --checksums-only
 
       - name: Generate release notes body
@@ -95,13 +106,16 @@ jobs:
             "| ``VocaStudio-Windows-x64.zip`` | Ready-to-run Windows folder (extract and double-click ``VocaStudio.exe``; supports fast in-app ``app.asar`` patches). |",
             "| ``VocaStudio-Portable-$ver.exe`` | Single-file portable Windows executable. |",
             "| ``VocaStudio-Setup-$ver.exe`` | Standard Windows installer with Start Menu/Desktop shortcuts and ``.vsp`` file association. |",
+            "| ``VocaStudio-VST3-Windows-x64.zip`` | Compiled ``VocaStudio.vst3`` plugin bundle for FL Studio, Synthesizer V (in VST3 hosts), and DAWs. |",
+            "| ``VocaStudio-VST3-Source.zip`` | Complete C++17 VST3 plugin source kit (CMake + Steinberg VST3 SDK v3.7.12). |",
             "| ``app.asar`` | Small app-only update patch used by VocaStudio's in-app auto-updater when the Electron runtime matches. |",
             "| ``update-manifest.json`` | Signed-size/SHA-256 update metadata checked automatically by ``VocaStudio.exe``. |",
             "| ``SHA256SUMS.txt`` | SHA-256 checksums for every release artifact. |",
             "",
             "### Included Capabilities",
+            "- Native VST3 plugin (``VocaStudio.vst3``) and Steinberg ``.vstpreset`` exporter with zero localhost ports.",
             "- Deterministic vocal phrasing & tuning for Synthesizer V (``.svp``), OpenUTAU (``.ustx``), Vocaloid 5-7 (``.vpr``), Vocaloid 4 / Piapro Studio (``.vsqx``), and MIDI (``.mid`` / ``.midi``).",
-            "- FL Studio compatibility: ``.pyscript`` Piano Roll scripts, Fruity HTML NoteBook launcher, and opt-in loopback-only (``127.0.0.1``) Local Host.",
+            "- Optional FL Studio 21.1+ Piano Roll ``.pyscript`` export.",
             "- Song Import with enhanced LRC lyric sync and deterministic YIN DSP vocal pitch tracking.",
             "- Native Windows Open/Save dialogs and ``.vsp`` project files.",
             "- In-app Windows Desktop auto-updater (Published Web URL + GitHub Releases, SHA-256 verification, safe rollback swap)."
@@ -114,6 +128,8 @@ jobs:
           Get-ChildItem -Path "release" -File | Select-Object Name, Length | Format-Table -AutoSize
           $required = @(
             "release/VocaStudio-Windows-x64.zip",
+            "release/VocaStudio-VST3-Windows-x64.zip",
+            "release/VocaStudio-VST3-Source.zip",
             "release/app.asar",
             "release/update-manifest.json",
             "release/SHA256SUMS.txt"
@@ -135,6 +151,8 @@ jobs:
             release/VocaStudio-Windows-x64.zip
             release/VocaStudio-Portable-*.exe
             release/VocaStudio-Setup-*.exe
+            release/VocaStudio-VST3-Windows-x64.zip
+            release/VocaStudio-VST3-Source.zip
             release/app.asar
             release/update-manifest.json
             release/SHA256SUMS.txt
