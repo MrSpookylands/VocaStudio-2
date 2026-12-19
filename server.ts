@@ -1,0 +1,192 @@
+import 'dotenv/config';
+import express from 'express';
+import path from 'path';
+import { fileURLToPath } from 'url';
+import fs from 'node:fs';
+import { resolveSongLinkOrQuery, safeFetchBinary } from './server/songLinkService.ts';
+import {
+  getDesktopBuildStatus,
+  resolveReadyDesktopZipPath,
+  startDesktopBuild,
+} from './server/desktopBuildService.ts';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+const PORT = Number(process.env.PORT) || 3000;
+
+async function startServer() {
+  const app = express();
+  app.use(express.json({ limit: '64kb' }));
+
+  app.get('/api/song-link/resolve', async (req, res) => {
+    try {
+      const url = typeof req.query.url === 'string' ? req.query.url : undefined;
+      const query = typeof req.query.q === 'string' ? req.query.q : undefined;
+      const title = typeof req.query.title === 'string' ? req.query.title : undefined;
+      const artist = typeof req.query.artist === 'string' ? req.query.artist : undefined;
+
+      const result = await resolveSongLinkOrQuery({ url, query, title, artist });
+      res.json(result);
+    } catch (err) {
+      const message =
+        err instanceof Error ? err.message : 'Unable to resolve this song link.';
+      res.status(400).json({ error: message });
+    }
+  });
+
+  app.get('/api/song-link/audio-proxy', async (req, res) => {
+    try {
+      const url = typeof req.query.url === 'string' ? req.query.url : '';
+      if (!url) {
+        res.status(400).json({ error: 'Missing url query parameter.' });
+        return;
+      }
+      const fetched = await safeFetchBinary(url);
+      res.setHeader('Content-Type', fetched.contentType);
+      res.setHeader('Cache-Control', 'public, max-age=300');
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.send(fetched.data);
+    } catch (err) {
+      const message =
+        err instanceof Error ? err.message : 'Unable to proxy audio stream.';
+      res.status(400).json({ error: message });
+    }
+  });
+
+  app.get('/api/desktop-build/status', (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.json(getDesktopBuildStatus());
+  });
+
+  app.post('/api/desktop-build/start', (req, res) => {
+    const force = req.body?.force === true;
+    res.setHeader('Cache-Control', 'no-store');
+    res.json(startDesktopBuild(force));
+  });
+
+  app.get('/api/desktop-build/download', (req, res) => {
+    const artifact = resolveReadyDesktopZipPath();
+    if (!artifact) {
+      res.status(404).json({
+        error: 'Windows desktop package has not been built yet.',
+      });
+      return;
+    }
+
+    const totalSize = artifact.sizeBytes;
+    res.setHeader('Content-Type', 'application/zip');
+    res.setHeader(
+      'Content-Disposition',
+      `attachment; filename="${artifact.fileName}"`
+    );
+    res.setHeader('Accept-Ranges', 'bytes');
+    res.setHeader('X-Accel-Buffering', 'no');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Cache-Control', 'no-store');
+
+    const rangeHeader = req.headers.range;
+    let start = 0;
+    let end = totalSize - 1;
+    let isPartial = false;
+
+    if (typeof rangeHeader === 'string' && rangeHeader.trim().length > 0) {
+      const match = /^bytes=(\d*)-(\d*)$/.exec(rangeHeader.trim());
+      if (!match || (match[1] === '' && match[2] === '')) {
+        res.setHeader('Content-Range', `bytes */${totalSize}`);
+        res.status(416).end();
+        return;
+      }
+
+      if (match[1] === '') {
+        // Suffix range: bytes=-N
+        const suffixLength = Number.parseInt(match[2], 10);
+        if (!Number.isSafeInteger(suffixLength) || suffixLength <= 0) {
+          res.setHeader('Content-Range', `bytes */${totalSize}`);
+          res.status(416).end();
+          return;
+        }
+        start = Math.max(0, totalSize - suffixLength);
+        end = totalSize - 1;
+      } else {
+        start = Number.parseInt(match[1], 10);
+        end = match[2] === '' ? totalSize - 1 : Number.parseInt(match[2], 10);
+      }
+
+      if (
+        !Number.isSafeInteger(start) ||
+        !Number.isSafeInteger(end) ||
+        start < 0 ||
+        end < start ||
+        start >= totalSize
+      ) {
+        res.setHeader('Content-Range', `bytes */${totalSize}`);
+        res.status(416).end();
+        return;
+      }
+
+      end = Math.min(end, totalSize - 1);
+      isPartial = true;
+    }
+
+    const chunkLength = end - start + 1;
+    if (isPartial) {
+      res.status(206);
+      res.setHeader('Content-Range', `bytes ${start}-${end}/${totalSize}`);
+    }
+    res.setHeader('Content-Length', String(chunkLength));
+
+    if (req.method === 'HEAD') {
+      res.end();
+      return;
+    }
+
+    const stream = fs.createReadStream(artifact.filePath, { start, end });
+    req.on('close', () => {
+      if (!stream.destroyed) {
+        stream.destroy();
+      }
+    });
+    stream.on('error', () => {
+      if (!res.headersSent) {
+        res.status(500).json({ error: 'Unable to stream desktop archive.' });
+      } else {
+        res.destroy();
+      }
+    });
+    stream.pipe(res);
+  });
+
+  if (process.env.NODE_ENV !== 'production') {
+    const { createServer: createViteServer } = await import('vite');
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distPath = path.resolve(__dirname, 'dist');
+    const indexPath = path.join(distPath, 'index.html');
+    app.use(express.static(distPath));
+    app.use((req, res, next) => {
+      if ((req.method !== 'GET' && req.method !== 'HEAD') || req.path.startsWith('/api/')) {
+        next();
+        return;
+      }
+      if (fs.existsSync(indexPath)) {
+        res.sendFile(indexPath);
+      } else {
+        res.status(404).send('Not Found');
+      }
+    });
+  }
+
+  app.listen(PORT, '0.0.0.0', () => {
+    console.log(`VocaStudio server running on http://0.0.0.0:${PORT}`);
+  });
+}
+
+startServer().catch((err) => {
+  console.error('Failed to start VocaStudio server:', err);
+  process.exit(1);
+});

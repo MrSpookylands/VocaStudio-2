@@ -1,0 +1,36 @@
+appId: com.vocastudio.desktop
+productName: VocaStudio
+copyright: Copyright © 2026 VocaStudio
+directories:
+  output: release
+  buildResources: electron/resources
+files:
+  - dist/**/*
+  - dist-electron/**/*
+  - electron/resources/icon.png
+  - package.json
+  - "!node_modules/**/*"
+asar: true
+win:
+  icon: electron/resources/icon.png
+  target:
+    - target: portable
+      arch:
+        - x64
+    - target: nsis
+      arch:
+        - x64
+portable:
+  artifactName: ${productName}-Portable-${version}.${ext}
+nsis:
+  artifactName: ${productName}-Setup-${version}.${ext}
+  oneClick: false
+  perMachine: false
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
+fileAssociations:
+  - ext: vsp
+    name: VocaStudio Project
+    description: VocaStudio Vocal Arrangement Project
+    role: Editor

@@ -1,0 +1,957 @@
+import type {
+  ArrangementProject,
+  AutomationLane,
+  BreathRule,
+  LanguageMode,
+  LrcTimedLine,
+  MelodyContour,
+  MidiGuideNote,
+  OpenUtauMode,
+  PitchPoint,
+  RhythmicDensity,
+  SynthEngine,
+  TimeSignature,
+  TuningRecommendation,
+  VocalNote,
+  VocalStyle,
+} from '../types/studio';
+import { SYNTH_PROFILES } from '../data/synthProfiles';
+import { foldPitchToRange, resolveVoicebank } from '../data/voicebanks';
+import { getTimeSignatureParts } from './musicTheory';
+import { getPhoneticTargetSpec, tokenizeLyricsForTarget } from './phonetics';
+import { recalibrateProjectForTarget } from './recalibrate';
+import type { ExtractedPitchNote } from './yinPitchTracker';
+
+interface SyllableToken {
+  lyric: string;
+  phoneme: string;
+  language: 'en' | 'jp';
+  sourceWord: string;
+  lineIndex: number;
+  isLineStart: boolean;
+  isLineEnd: boolean;
+  onsetOffsetMs: number;
+  isStressed: boolean;
+}
+
+export interface PlacementOptions {
+  lyrics: string;
+  languageMode: LanguageMode;
+  bpm: number;
+  timeSignature: TimeSignature;
+  musicalKey: string;
+  vocalStyle: VocalStyle;
+  engine: SynthEngine;
+  voicebankId?: string;
+  openUtauMode?: OpenUtauMode;
+  melodyContour?: MelodyContour;
+  rhythmicDensity?: RhythmicDensity;
+  breathRule?: BreathRule;
+  midiGuideNotes?: MidiGuideNote[] | null;
+  lrcLines?: LrcTimedLine[] | null;
+  extractedPitchNotes?: ExtractedPitchNote[] | null;
+  preserveExtractedPitches?: boolean;
+}
+
+const KEY_ROOT_OFFSETS: Record<string, number> = {
+  C: 0,
+  'C#': 1,
+  Db: 1,
+  D: 2,
+  'D#': 3,
+  Eb: 3,
+  E: 4,
+  F: 5,
+  'F#': 6,
+  Gb: 6,
+  G: 7,
+  'G#': 8,
+  Ab: 8,
+  A: 9,
+  'A#': 10,
+  Bb: 10,
+  B: 11,
+};
+
+function buildVoicebankScalePitches(
+  musicalKey: string,
+  minMidi: number,
+  maxMidi: number
+): number[] {
+  const [rootStr = 'C', modeStr = 'Major'] = musicalKey.split(/\s+/);
+  const rootPc = KEY_ROOT_OFFSETS[rootStr] ?? 0;
+  const intervals = modeStr.toLowerCase().includes('minor')
+    ? [0, 2, 3, 5, 7, 8, 10]
+    : [0, 2, 4, 5, 7, 9, 11];
+
+  const pitches: number[] = [];
+  for (let m = minMidi; m <= maxMidi; m++) {
+    const rel = (((m - rootPc) % 12) + 12) % 12;
+    if (intervals.includes(rel)) {
+      pitches.push(m);
+    }
+  }
+  if (pitches.length === 0) {
+    for (let m = minMidi; m <= maxMidi; m += 2) pitches.push(m);
+  }
+  return pitches;
+}
+
+function pickContourDegreeIndex(
+  contour: MelodyContour,
+  progress: number,
+  lineIndex: number,
+  scaleLen: number,
+  isLineEnd: boolean,
+  isStressed: boolean
+): number {
+  const mid = Math.floor(scaleLen * 0.45);
+  const low = Math.max(0, Math.floor(scaleLen * 0.22));
+  const high = Math.min(scaleLen - 1, Math.floor(scaleLen * 0.78));
+
+  if (contour === 'steady') {
+    const anchor = Math.min(scaleLen - 1, mid);
+    const stressLift = isStressed && !isLineEnd ? 1 : 0;
+    return isLineEnd
+      ? anchor
+      : Math.min(scaleLen - 1, anchor + (progress > 0.45 && progress < 0.85 ? stressLift : 0));
+  }
+
+  if (contour === 'ascending') {
+    const lineLift = lineIndex % 3;
+    const raw = low + Math.round(progress * (high - low)) + lineLift;
+    return Math.min(scaleLen - 1, Math.max(0, raw));
+  }
+
+  if (contour === 'stepwise') {
+    const wave = Math.sin(progress * Math.PI + (lineIndex % 2) * 0.55);
+    const span = Math.max(2, Math.floor((high - low) * 0.58));
+    const stressBump = isStressed ? 1 : 0;
+    const idx = mid + Math.round(wave * span * 0.58) + stressBump;
+    return Math.min(scaleLen - 1, Math.max(0, idx));
+  }
+
+  if (contour === 'syncopated') {
+    const pattern = [0, 2, 4, 2, 3, 5, 4, 2];
+    const step = Math.floor(progress * (pattern.length - 1));
+    const offset = pattern[step] ?? 0;
+    const base = Math.max(0, low + (lineIndex % 2));
+    return Math.min(scaleLen - 1, base + offset);
+  }
+
+  const archWave = Math.sin(progress * Math.PI);
+  const raw = low + Math.round(archWave * (high - low)) + (lineIndex % 2) + (isStressed ? 1 : 0);
+  const clamped = Math.min(scaleLen - 1, Math.max(0, raw));
+  return isLineEnd ? Math.max(low, Math.min(scaleLen - 1, mid)) : clamped;
+}
+
+/**
+ * VocaStudio Harmonic Prosody & Coarticulation Model:
+ * Computes interval-aware F0 entry glides, overshoot peaks, and phrase-tail decays
+ * deterministically from interval direction, consonant class, and vocal style.
+ */
+function buildHarmonicProsodyPitchPoints(
+  durationBeats: number,
+  prevMidi: number | null,
+  currMidi: number,
+  isLineStart: boolean,
+  isLineEnd: boolean,
+  isStressed: boolean,
+  vocalStyle: VocalStyle
+): PitchPoint[] {
+  if (vocalStyle === 'rhythmic-rap') {
+    return [
+      { offsetRatio: 0, cents: isLineStart ? -22 : -10 },
+      { offsetRatio: 0.18, cents: 0 },
+      { offsetRatio: 1, cents: isLineEnd ? -12 : 0 },
+    ];
+  }
+
+  const interval = prevMidi !== null ? currMidi - prevMidi : 0;
+  let entryCents = isLineStart
+    ? vocalStyle === 'intimate-ballad'
+      ? -78
+      : -56
+    : -20;
+
+  // Coarticulate entry glide direction based on melodic leap from preceding note
+  if (!isLineStart && interval >= 4) {
+    entryCents = -Math.min(95, 25 + interval * 7);
+  } else if (!isLineStart && interval <= -3) {
+    entryCents = Math.min(48, 12 + Math.abs(interval) * 4);
+  }
+
+  const styleOver =
+    vocalStyle === 'crisp-rock'
+      ? 26
+      : vocalStyle === 'energetic-pop'
+      ? 16
+      : vocalStyle === 'ethereal-ambient'
+      ? 8
+      : 6;
+
+  const leapOver = interval >= 4 ? Math.min(34, styleOver + interval * 2) : styleOver;
+  const peakCents = isStressed || interval >= 3 ? leapOver : Math.round(leapOver * 0.45);
+  const tailDrop =
+    isLineEnd && durationBeats >= 0.9
+      ? vocalStyle === 'intimate-ballad'
+        ? -26
+        : -18
+      : 0;
+
+  return [
+    { offsetRatio: 0, cents: Math.round(entryCents) },
+    { offsetRatio: 0.22, cents: Math.round(peakCents) },
+    { offsetRatio: 0.56, cents: 0 },
+    { offsetRatio: 1, cents: Math.round(tailDrop) },
+  ];
+}
+
+function createBreathNote(
+  id: string,
+  startBeat: number,
+  durationBeats: number,
+  midiPitch: number,
+  language: 'en' | 'jp'
+): VocalNote {
+  return {
+    id,
+    lyric: 'br',
+    phoneme: 'br',
+    language,
+    startBeat: Number(Math.max(0, startBeat).toFixed(3)),
+    durationBeats: Number(Math.max(0.15, durationBeats).toFixed(3)),
+    midiPitch,
+    velocity: 54,
+    isBreath: true,
+    onsetOffsetMs: 0,
+    transitionStyle: 'crisp',
+    vibrato: { depthCents: 0, rateHz: 5.0, onsetRatio: 1 },
+    pitchPoints: [
+      { offsetRatio: 0, cents: 0 },
+      { offsetRatio: 1, cents: 0 },
+    ],
+    evecTag: 'Whisper',
+    expressionHint: 'Breath pause',
+  };
+}
+
+function getDensityStep(
+  density: RhythmicDensity,
+  style: VocalStyle,
+  minNoteBeats: number
+): { baseStep: number; lineEndMinHold: number; gapAfterLine: number } {
+  const safeMin = Math.max(0.25, minNoteBeats);
+  if (density === 'sparse') {
+    return { baseStep: 1.0, lineEndMinHold: 2.0, gapAfterLine: 0.5 };
+  }
+  if (density === 'groove') {
+    return {
+      baseStep: Math.max(safeMin, 0.5),
+      lineEndMinHold: 1.25,
+      gapAfterLine: 0.25,
+    };
+  }
+  if (density === 'dense') {
+    return {
+      baseStep: Math.max(
+        minNoteBeats,
+        style === 'rhythmic-rap' ? 0.25 : 0.375
+      ),
+      lineEndMinHold: 0.75,
+      gapAfterLine: 0.25,
+    };
+  }
+  return {
+    baseStep: Math.max(safeMin, 0.5),
+    lineEndMinHold: 1.5,
+    gapAfterLine: 0.5,
+  };
+}
+
+function deriveTitleFromLyrics(lyrics: string): string {
+  const firstLine =
+    lyrics
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .find(Boolean) || '';
+  const words = firstLine.split(/\s+/).slice(0, 4).join(' ');
+  return words ? `${words}` : 'VocaStudio Arrangement';
+}
+
+export function placeVocalArrangement(options: PlacementOptions): {
+  title: string;
+  notes: VocalNote[];
+  lanes: AutomationLane[];
+  recommendation: TuningRecommendation;
+  usedMidiGuide: boolean;
+} {
+  const {
+    lyrics,
+    languageMode,
+    bpm,
+    timeSignature,
+    musicalKey,
+    vocalStyle,
+    engine,
+    voicebankId,
+    openUtauMode = 'diffsinger',
+    melodyContour = 'arch',
+    rhythmicDensity = 'balanced',
+    breathRule = 'line-break',
+    midiGuideNotes,
+    lrcLines,
+    extractedPitchNotes,
+    preserveExtractedPitches = false,
+  } = options;
+
+  const vb = resolveVoicebank(engine, voicebankId);
+  const spec = getPhoneticTargetSpec(engine, vb, openUtauMode);
+  const lineTokenGroups = tokenizeLyricsForTarget(lyrics, languageMode, spec);
+
+  const tokens: SyllableToken[] = [];
+  for (const group of lineTokenGroups) {
+    group.tokens.forEach((tok, idx) => {
+      tokens.push({
+        lyric: tok.lyric,
+        phoneme: tok.phoneme,
+        language: tok.language,
+        sourceWord: tok.sourceWord,
+        lineIndex: group.lineIndex,
+        isLineStart: idx === 0,
+        isLineEnd: idx === group.tokens.length - 1,
+        onsetOffsetMs: tok.onsetOffsetMs,
+        isStressed: tok.isStressed,
+      });
+    });
+  }
+
+  if (tokens.length === 0) {
+    throw new Error('Please enter lyrics before placing vocal blocks.');
+  }
+
+  const { beatsPerBar } = getTimeSignatureParts(timeSignature);
+  const baseTs = Date.now();
+  const placedNotes: VocalNote[] = [];
+
+  const clampDurForVoicebank = (rawDur: number): number => {
+    const floored = Math.max(spec.minNoteBeats, rawDur);
+    const capped = spec.maxNoteBeats ? Math.min(spec.maxNoteBeats, floored) : floored;
+    return Number(capped.toFixed(3));
+  };
+
+  const useExtractedPitch = Boolean(
+    extractedPitchNotes && extractedPitchNotes.length > 0
+  );
+  const usedMidiGuide = Boolean(
+    !useExtractedPitch && midiGuideNotes && midiGuideNotes.length > 0
+  );
+
+  const normalizeStreamTiming = <
+    T extends { startBeat: number; durationBeats: number }
+  >(
+    stream: T[]
+  ): T[] => {
+    if (stream.length === 0) return [];
+    const sorted = [...stream].sort((a, b) => a.startBeat - b.startBeat);
+    const leadShift = sorted[0].startBeat > 2.0 ? sorted[0].startBeat : 0;
+    let extraCompactShift = 0;
+    let prevEnd = 0;
+    return sorted.map((item, idx) => {
+      const shiftedStart = Math.max(0, item.startBeat - leadShift - extraCompactShift);
+      if (idx > 0) {
+        const gap = shiftedStart - prevEnd;
+        if (gap > 4.0) {
+          extraCompactShift += gap - 1.5;
+        }
+      }
+      const startBeat = Number(
+        Math.max(0, item.startBeat - leadShift - extraCompactShift).toFixed(3)
+      );
+      const durationBeats = Number(
+        Math.min(4.0, Math.max(0.14, item.durationBeats)).toFixed(3)
+      );
+      prevEnd = startBeat + durationBeats;
+      return {
+        ...item,
+        startBeat,
+        durationBeats,
+      };
+    });
+  };
+
+  // Mode 1: Copy Vocal Pitch (YIN DSP Extracted Pitch + Contour Notes)
+  if (useExtractedPitch && extractedPitchNotes) {
+    const pitchStream = normalizeStreamTiming(extractedPitchNotes);
+
+    // Build exact 1:1 slots (repeating/subdividing longest held YIN segments if lyrics exceed pitch notes)
+    const slots: ExtractedPitchNote[] = [];
+    if (tokens.length <= pitchStream.length) {
+      for (let i = 0; i < tokens.length; i++) {
+        slots.push(pitchStream[i]);
+      }
+    } else {
+      const extraNeeded = tokens.length - pitchStream.length;
+      const splitCounts = new Array<number>(pitchStream.length).fill(1);
+      for (let k = 0; k < extraNeeded; k++) {
+        let bestIdx = 0;
+        let bestScore = -1;
+        for (let g = 0; g < pitchStream.length; g++) {
+          const score = pitchStream[g].durationBeats / splitCounts[g];
+          if (score > bestScore) {
+            bestScore = score;
+            bestIdx = g;
+          }
+        }
+        splitCounts[bestIdx]++;
+      }
+      for (let g = 0; g < pitchStream.length; g++) {
+        const count = splitCounts[g];
+        const subDur = pitchStream[g].durationBeats / count;
+        for (let s = 0; s < count; s++) {
+          slots.push({
+            ...pitchStream[g],
+            startBeat: pitchStream[g].startBeat + s * subDur,
+            durationBeats: subDur,
+          });
+        }
+      }
+    }
+
+    for (let i = 0; i < tokens.length; i++) {
+      const tok = tokens[i];
+      const slot = slots[i];
+      const prev = placedNotes[placedNotes.length - 1];
+
+      if (
+        prev &&
+        breathRule !== 'off' &&
+        (tok.isLineStart || breathRule === 'minimal') &&
+        slot.startBeat - (prev.startBeat + prev.durationBeats) >= 0.42
+      ) {
+        const brDur = Math.min(
+          0.42,
+          slot.startBeat - (prev.startBeat + prev.durationBeats)
+        );
+        placedNotes.push(
+          createBreathNote(
+            `note-${baseTs}-br-${placedNotes.length}`,
+            slot.startBeat - brDur,
+            brDur,
+            prev.midiPitch,
+            tok.language
+          )
+        );
+      }
+
+      const safePitch = preserveExtractedPitches
+        ? Math.max(40, Math.min(88, Math.round(slot.midiPitch)))
+        : foldPitchToRange(slot.midiPitch, vb.minMidi, vb.maxMidi);
+      const dur = clampDurForVoicebank(slot.durationBeats);
+
+      placedNotes.push({
+        id: `note-${baseTs}-${placedNotes.length}`,
+        lyric: tok.lyric,
+        phoneme: tok.phoneme,
+        language: tok.language,
+        startBeat: Number(Math.max(0, slot.startBeat).toFixed(3)),
+        durationBeats: dur,
+        midiPitch: safePitch,
+        velocity: Math.min(127, Math.max(45, Math.round(slot.velocity))),
+        isBreath: false,
+        onsetOffsetMs: tok.onsetOffsetMs,
+        transitionStyle: tok.isLineStart ? 'scoop' : 'legato',
+        vibrato: slot.vibrato,
+        pitchPoints: slot.pitchPoints,
+        evecTag: 'Normal',
+        expressionHint: `${tok.sourceWord} -> ${tok.lyric} [${tok.phoneme}] · Song Pitch Copy`,
+      });
+    }
+  } else if (usedMidiGuide && midiGuideNotes) {
+    // Mode 2: Standard MIDI Guide Alignment
+    const guide = normalizeStreamTiming(midiGuideNotes);
+    const totalTokens = tokens.length;
+    const slots: MidiGuideNote[] = [];
+
+    if (totalTokens <= guide.length) {
+      for (let i = 0; i < totalTokens; i++) {
+        slots.push(guide[i]);
+      }
+    } else {
+      const extraNeeded = totalTokens - guide.length;
+      const splitCounts = new Array<number>(guide.length).fill(1);
+      for (let k = 0; k < extraNeeded; k++) {
+        let bestIdx = 0;
+        let bestScore = -1;
+        for (let g = 0; g < guide.length; g++) {
+          const score = guide[g].durationBeats / splitCounts[g];
+          if (score > bestScore) {
+            bestScore = score;
+            bestIdx = g;
+          }
+        }
+        splitCounts[bestIdx]++;
+      }
+      for (let g = 0; g < guide.length; g++) {
+        const count = splitCounts[g];
+        const subDur = guide[g].durationBeats / count;
+        for (let s = 0; s < count; s++) {
+          slots.push({
+            startBeat: guide[g].startBeat + s * subDur,
+            durationBeats: subDur,
+            midiPitch: guide[g].midiPitch,
+            velocity: guide[g].velocity,
+          });
+        }
+      }
+    }
+
+    let prevSungMidi: number | null = null;
+    for (let i = 0; i < totalTokens; i++) {
+      const tok = tokens[i];
+      const slot = slots[i];
+      const prev = placedNotes[placedNotes.length - 1];
+
+      if (
+        prev &&
+        breathRule !== 'off' &&
+        (tok.isLineStart || breathRule === 'minimal') &&
+        slot.startBeat - (prev.startBeat + prev.durationBeats) >= 0.4
+      ) {
+        const brDur = Math.min(
+          0.42,
+          slot.startBeat - (prev.startBeat + prev.durationBeats)
+        );
+        placedNotes.push(
+          createBreathNote(
+            `note-${baseTs}-br-${placedNotes.length}`,
+            slot.startBeat - brDur,
+            brDur,
+            prev.midiPitch,
+            tok.language
+          )
+        );
+      }
+
+      const safePitch = foldPitchToRange(slot.midiPitch, vb.minMidi, vb.maxMidi);
+      const dur = clampDurForVoicebank(slot.durationBeats);
+      const vibDepth =
+        tok.isLineEnd && dur >= 0.85 && vocalStyle !== 'rhythmic-rap'
+          ? 28
+          : dur >= 1.25
+          ? 22
+          : 0;
+
+      placedNotes.push({
+        id: `note-${baseTs}-${placedNotes.length}`,
+        lyric: tok.lyric,
+        phoneme: tok.phoneme,
+        language: tok.language,
+        startBeat: Number(slot.startBeat.toFixed(3)),
+        durationBeats: dur,
+        midiPitch: safePitch,
+        velocity: Math.min(127, Math.max(40, Math.round(slot.velocity))),
+        isBreath: false,
+        onsetOffsetMs: tok.onsetOffsetMs,
+        transitionStyle: tok.isLineStart ? 'scoop' : 'legato',
+        vibrato: {
+          depthCents: vibDepth,
+          rateHz: 5.3,
+          onsetRatio: 0.55,
+        },
+        pitchPoints: buildHarmonicProsodyPitchPoints(
+          dur,
+          prevSungMidi,
+          safePitch,
+          tok.isLineStart,
+          tok.isLineEnd,
+          tok.isStressed,
+          vocalStyle
+        ),
+        evecTag: 'Normal',
+        expressionHint: `${tok.sourceWord} -> ${tok.lyric} [${tok.phoneme}] · MIDI Guide`,
+      });
+      prevSungMidi = safePitch;
+    }
+  } else {
+    // Mode 3: Harmonic Prosody & Contour (with optional synced LRC line timestamps)
+    const scale = buildVoicebankScalePitches(musicalKey, vb.minMidi, vb.maxMidi);
+    const { baseStep, lineEndMinHold, gapAfterLine } = getDensityStep(
+      rhythmicDensity,
+      vocalStyle,
+      spec.minNoteBeats
+    );
+
+    const lineGroups = new Map<number, SyllableToken[]>();
+    for (const tok of tokens) {
+      const list = lineGroups.get(tok.lineIndex) || [];
+      list.push(tok);
+      lineGroups.set(tok.lineIndex, list);
+    }
+
+    const sortedLines = Array.from(lineGroups.entries()).sort(
+      (a, b) => a[0] - b[0]
+    );
+    const hasLrcTiming = Boolean(lrcLines && lrcLines.length > 0);
+    const beatsPerSec = Math.max(40, bpm) / 60;
+
+    // Match tokenized lyric lines to LRC timestamps cleanly without index shift
+    const rawTextLines = lyrics
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter(Boolean);
+    const normalizeLineForMatch = (s: string) =>
+      s
+        .toLowerCase()
+        .replace(/[^\p{L}\p{N}]+/gu, ' ')
+        .trim();
+
+    const matchedLrcByLine = new Map<number, LrcTimedLine>();
+    if (hasLrcTiming && lrcLines) {
+      let lrcSearchIdx = 0;
+      sortedLines.forEach(([lineNum], sIdx) => {
+        const rawText = rawTextLines[lineNum] || '';
+        const normTarget = normalizeLineForMatch(rawText);
+        if (normTarget) {
+          for (let j = lrcSearchIdx; j < lrcLines.length; j++) {
+            const normCand = normalizeLineForMatch(lrcLines[j].text);
+            if (
+              normCand === normTarget ||
+              (normTarget.length >= 6 &&
+                (normCand.includes(normTarget) || normTarget.includes(normCand)))
+            ) {
+              matchedLrcByLine.set(lineNum, lrcLines[j]);
+              lrcSearchIdx = j + 1;
+              return;
+            }
+          }
+        }
+        if (sIdx < lrcLines.length && sortedLines.length === lrcLines.length) {
+          matchedLrcByLine.set(lineNum, lrcLines[sIdx]);
+        }
+      });
+    }
+
+    const firstMatchedLrc =
+      sortedLines.length > 0 ? matchedLrcByLine.get(sortedLines[0][0]) : undefined;
+    const lrcOffsetSec = firstMatchedLrc ? firstMatchedLrc.startSec : 0;
+
+    const maxAvgBeatsPerSyl =
+      rhythmicDensity === 'dense'
+        ? 0.52
+        : rhythmicDensity === 'groove'
+        ? 0.68
+        : rhythmicDensity === 'sparse'
+        ? 0.98
+        : 0.76;
+    const maxInnerSylBeats =
+      rhythmicDensity === 'sparse' ? 1.1 : rhythmicDensity === 'dense' ? 0.7 : 0.9;
+    const maxEndSylBeats =
+      rhythmicDensity === 'sparse' ? 2.2 : rhythmicDensity === 'dense' ? 1.25 : 1.75;
+
+    let cursorBeat = 0;
+    let lrcWarpShiftBeats = 0;
+    let lastBreathBeat = -10;
+    let prevSungMidi: number | null = null;
+
+    for (let lIdx = 0; lIdx < sortedLines.length; lIdx++) {
+      const [lineNum, lineToks] = sortedLines[lIdx];
+      const matchedLrc = matchedLrcByLine.get(lineNum) || null;
+
+      if (matchedLrc) {
+        const rawTargetStartBeat =
+          (matchedLrc.startSec - lrcOffsetSec) * beatsPerSec - lrcWarpShiftBeats;
+        const rawGap = rawTargetStartBeat - cursorBeat;
+
+        // Compact huge instrumental intros/breaks so lyrics stay musically playable
+        const maxGapAllowed = rawGap > 8.0 ? 3.0 : 2.0;
+        let targetStartBeat = rawTargetStartBeat;
+        if (lIdx > 0 && rawGap > maxGapAllowed) {
+          const trim = rawGap - maxGapAllowed;
+          lrcWarpShiftBeats += trim;
+          targetStartBeat = cursorBeat + maxGapAllowed;
+        } else if (lIdx === 0 && rawTargetStartBeat > 1.5) {
+          lrcWarpShiftBeats += rawTargetStartBeat;
+          targetStartBeat = 0;
+        } else if (rawTargetStartBeat < cursorBeat) {
+          targetStartBeat = cursorBeat + (lIdx > 0 && breathRule !== 'off' ? 0.25 : 0);
+        }
+
+        targetStartBeat = Number(Math.max(cursorBeat, targetStartBeat).toFixed(3));
+
+        if (
+          lIdx > 0 &&
+          breathRule !== 'off' &&
+          targetStartBeat - cursorBeat >= 0.32
+        ) {
+          const brDur = Math.min(0.4, targetStartBeat - cursorBeat);
+          const prevPitch =
+            prevSungMidi ?? scale[Math.floor(scale.length / 2)];
+          placedNotes.push(
+            createBreathNote(
+              `note-${baseTs}-br-${placedNotes.length}`,
+              targetStartBeat - brDur,
+              brDur,
+              prevPitch,
+              lineToks[0]?.language || 'en'
+            )
+          );
+        }
+        cursorBeat = targetStartBeat;
+      } else if (lIdx > 0 && breathRule !== 'off') {
+        const shouldBreath =
+          breathRule === 'line-break' ||
+          (breathRule === 'two-bars' &&
+            cursorBeat - lastBreathBeat >= beatsPerBar * 2 - 0.5) ||
+          (breathRule === 'minimal' && lIdx % 2 === 0);
+
+        if (shouldBreath) {
+          const brDur = 0.38;
+          const prevPitch =
+            placedNotes[placedNotes.length - 1]?.midiPitch ??
+            scale[Math.floor(scale.length / 2)];
+          placedNotes.push(
+            createBreathNote(
+              `note-${baseTs}-br-${placedNotes.length}`,
+              cursorBeat,
+              brDur,
+              prevPitch,
+              lineToks[0]?.language || 'en'
+            )
+          );
+          cursorBeat = Number((cursorBeat + brDur).toFixed(3));
+          lastBreathBeat = cursorBeat;
+        }
+      }
+
+      if (!matchedLrc) {
+        cursorBeat = Number((Math.ceil(cursorBeat * 4) / 4).toFixed(3));
+      }
+
+      // Compute stress-weighted syllable durations capped to a natural singing range
+      const rawLrcSpanBeats = matchedLrc
+        ? Math.max(0.4, (matchedLrc.endSec - matchedLrc.startSec) * beatsPerSec)
+        : 0;
+      const naturalMaxSpan = lineToks.length * maxAvgBeatsPerSyl + 0.55;
+      const lrcSpanBeats = matchedLrc
+        ? Math.max(
+            lineToks.length * spec.minNoteBeats,
+            Math.min(rawLrcSpanBeats, naturalMaxSpan)
+          )
+        : 0;
+      const weights = lineToks.map((t) =>
+        t.isLineEnd ? 1.55 : t.isStressed ? 1.2 : 0.85
+      );
+      const totalWeight = weights.reduce((a, b) => a + b, 0) || 1;
+
+      for (let tIdx = 0; tIdx < lineToks.length; tIdx++) {
+        const tok = lineToks[tIdx];
+        const progress =
+          lineToks.length <= 1 ? 0.5 : tIdx / (lineToks.length - 1);
+
+        let dur = baseStep;
+        if (matchedLrc) {
+          const weighted = (weights[tIdx] / totalWeight) * lrcSpanBeats;
+          const perSylCap = tok.isLineEnd ? maxEndSylBeats : maxInnerSylBeats;
+          dur = Math.min(perSylCap, weighted);
+        } else if (tok.isLineEnd) {
+          const nextBar =
+            Math.ceil((cursorBeat + lineEndMinHold) / beatsPerBar) * beatsPerBar;
+          const distToBar = nextBar - cursorBeat;
+          dur =
+            distToBar >= lineEndMinHold && distToBar <= lineEndMinHold + 1.25
+              ? Math.max(0.5, distToBar - (breathRule === 'off' ? 0.25 : 0.4))
+              : lineEndMinHold;
+        } else if (rhythmicDensity === 'groove') {
+          dur =
+            tIdx % 3 === 0
+              ? 0.75
+              : tIdx % 3 === 1
+              ? Math.max(spec.minNoteBeats, 0.25)
+              : 0.5;
+        } else if (tok.isStressed && baseStep <= 0.5 && lineToks.length > 3) {
+          dur = Number((baseStep * 1.25).toFixed(3));
+        }
+
+        dur = clampDurForVoicebank(dur);
+
+        const degreeIdx = pickContourDegreeIndex(
+          melodyContour,
+          progress,
+          lineNum,
+          scale.length,
+          tok.isLineEnd,
+          tok.isStressed
+        );
+        const midiPitch = scale[degreeIdx] ?? scale[0];
+        const velBase = tok.isStressed ? 94 : tok.isLineEnd ? 84 : 78;
+        const vibDepth =
+          vocalStyle === 'rhythmic-rap'
+            ? 0
+            : tok.isLineEnd && dur >= 0.85
+            ? vocalStyle === 'intimate-ballad'
+              ? 34
+              : 28
+            : 0;
+
+        placedNotes.push({
+          id: `note-${baseTs}-${placedNotes.length}`,
+          lyric: tok.lyric,
+          phoneme: tok.phoneme,
+          language: tok.language,
+          startBeat: Number(cursorBeat.toFixed(3)),
+          durationBeats: dur,
+          midiPitch,
+          velocity: velBase,
+          isBreath: false,
+          onsetOffsetMs: tok.onsetOffsetMs,
+          transitionStyle: tok.isLineStart
+            ? 'scoop'
+            : prevSungMidi !== null && midiPitch - prevSungMidi >= 4
+            ? 'overshoot'
+            : tok.isLineEnd
+            ? 'legato'
+            : rhythmicDensity === 'dense'
+            ? 'crisp'
+            : 'legato',
+          vibrato: {
+            depthCents: vibDepth,
+            rateHz: vocalStyle === 'intimate-ballad' ? 5.0 : 5.5,
+            onsetRatio: dur >= 1.2 ? 0.45 : 0.6,
+          },
+          pitchPoints: buildHarmonicProsodyPitchPoints(
+            dur,
+            prevSungMidi,
+            midiPitch,
+            tok.isLineStart,
+            tok.isLineEnd,
+            tok.isStressed,
+            vocalStyle
+          ),
+          evecTag: 'Normal',
+          expressionHint: matchedLrc
+            ? `"${tok.sourceWord}" -> ${tok.lyric} [${tok.phoneme}] · LRC Synced`
+            : tok.sourceWord !== tok.lyric
+            ? `"${tok.sourceWord}" -> ${tok.lyric} [${tok.phoneme}]`
+            : `${melodyContour} · ${spec.displayLabel}`,
+        });
+
+        prevSungMidi = midiPitch;
+        cursorBeat = Number((cursorBeat + dur).toFixed(3));
+      }
+
+      if (!matchedLrc && lIdx < sortedLines.length - 1 && breathRule === 'off') {
+        cursorBeat = Number((cursorBeat + gapAfterLine).toFixed(3));
+      }
+    }
+  }
+
+  const maxBeat = placedNotes.reduce(
+    (acc, n) => Math.max(acc, n.startBeat + n.durationBeats),
+    8
+  );
+  const profile = SYNTH_PROFILES[engine];
+  const baseLanes: AutomationLane[] = profile.lanes.map((tmpl) => {
+    const pts: Array<{ beat: number; value: number }> = [
+      { beat: 0, value: tmpl.defaultValue },
+    ];
+    const span = tmpl.max - tmpl.min;
+    const sung = placedNotes.filter((n) => !n.isBreath);
+    const step = Math.max(1, Math.floor(sung.length / 12));
+
+    for (let i = 0; i < sung.length; i += step) {
+      const n = sung[i];
+      const normPitch =
+        (n.midiPitch - vb.minMidi) / Math.max(1, vb.maxMidi - vb.minMidi);
+      const isBreathAdj = placedNotes.some(
+        (b) =>
+          b.isBreath &&
+          (Math.abs(b.startBeat - (n.startBeat + n.durationBeats)) < 0.25 ||
+            Math.abs(b.startBeat + b.durationBeats - n.startBeat) < 0.25)
+      );
+
+      let val = tmpl.defaultValue;
+      const key = tmpl.paramKey.toLowerCase();
+      if (key.includes('dyn') || key === 'loudness') {
+        const velBias = ((n.velocity - 82) / 45) * span * 0.1;
+        val = tmpl.defaultValue + (normPitch - 0.35) * span * 0.18 + velBias;
+      } else if (key.includes('bre') || key === 'air') {
+        val = tmpl.defaultValue + (isBreathAdj ? span * 0.18 : -span * 0.04);
+      } else if (
+        key.includes('ten') ||
+        key === 'exciter' ||
+        key === 'cle' ||
+        key === 'clearness'
+      ) {
+        val = tmpl.defaultValue + (normPitch - 0.5) * span * 0.18;
+      } else if (key === 'gwl') {
+        val =
+          (vocalStyle === 'crisp-rock' || vb.id === 'v4-flower') &&
+          normPitch > 0.7
+            ? 24
+            : 0;
+      } else if (key.includes('pit')) {
+        val = tmpl.defaultValue;
+      } else {
+        val = tmpl.defaultValue + (normPitch - 0.5) * span * 0.08;
+      }
+
+      pts.push({
+        beat: Number(Math.max(0.1, n.startBeat).toFixed(2)),
+        value: Number(Math.min(tmpl.max, Math.max(tmpl.min, val)).toFixed(1)),
+      });
+    }
+    pts.push({ beat: Math.ceil(maxBeat), value: tmpl.defaultValue });
+    return {
+      id: `${engine}-${tmpl.paramKey}`,
+      paramKey: tmpl.paramKey,
+      label: tmpl.label,
+      unit: tmpl.unit,
+      min: tmpl.min,
+      max: tmpl.max,
+      defaultValue: tmpl.defaultValue,
+      description: tmpl.description,
+      points: pts,
+    };
+  });
+
+  const draftProject: ArrangementProject = {
+    id: `placed-${baseTs}`,
+    title: deriveTitleFromLyrics(lyrics),
+    lyrics,
+    languageMode,
+    bpm,
+    timeSignature,
+    musicalKey,
+    vocalStyle,
+    engine,
+    voicebankId: vb.id,
+    openUtauMode,
+    melodyContour,
+    rhythmicDensity,
+    breathRule,
+    notes: placedNotes,
+    lanes: baseLanes,
+    recommendation: {
+      engine,
+      voicebankArchetype: vb.name,
+      summary: vb.promptGuidance,
+      globalSettings: [],
+      phrasingTips: [],
+    },
+    updatedAt: new Date().toISOString(),
+  };
+
+  const calibrated = recalibrateProjectForTarget(draftProject, vb, {
+    skipPhoneticAdapt: true,
+    preserveUserPitch: preserveExtractedPitches,
+  });
+
+  return {
+    title: draftProject.title,
+    notes: calibrated.notes,
+    lanes: calibrated.lanes,
+    recommendation: calibrated.recommendation,
+    usedMidiGuide,
+  };
+}

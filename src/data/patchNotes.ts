@@ -1,0 +1,188 @@
+import type { PatchNoteEntry } from '../types/studio';
+
+export const PATCH_NOTES: PatchNoteEntry[] = [
+  {
+    version: '1.7.1',
+    date: 'Dec 18, 2026',
+    title: 'In-App Windows Zip Builder, FL Studio Local Host, Song Spacing Fixes & Patch Notes Modal',
+    summary:
+      'Fixed the Windows .zip download packaging, replaced the dead FL Studio localhost URL with a working opt-in loopback host, tightened imported song lyric note spacing, and moved Patch Notes into a centered modal.',
+    changes: [
+      'Fixed empty/corrupted Windows Desktop .zip downloads with Windows-native archive metadata, explicit directory entries, HTTP Range (206/416) streaming, and an 8 MiB chunked downloader with retries and ZIP integrity verification.',
+      'Fixed FL Studio localhost & Bridge: added an opt-in loopback-only (127.0.0.1) Local Host toggle in the Windows Desktop app (zero open ports by default), editable URL controls, cloud-preview auth warnings, clipboard fallback, and sanitized .pyscript / Fruity HTML launcher exports with an optional append mode.',
+      'Fixed imported song lyrics spacing: stripped enhanced LRC word timestamps (<mm:ss.xx>), honored [offset:ms] tags, skipped non-lyric markers, capped stretched line durations across instrumental breaks, compacted excessive inter-line gaps, prevented stale MIDI guides from overriding LRC lyrics, and preserved LRC sync across synth/voicebank switches.',
+      'Fixed audio playback startup timing on suspended AudioContext, reset the Transport bar playhead when playback ends naturally, aligned automation lane vertical drag padding, canceled late drag frames on pointer-up, cleared stale local Song Import overrides on new lookups, and closed dangling MIDI notes at end-of-track.',
+      'Moved Patch Notes into a centered modal dialog opened from the header updates icon (and the Help → Patch Notes desktop menu item) with Escape-key and backdrop closing.',
+    ],
+  },
+  {
+    version: '1.7.0',
+    date: 'Dec 17, 2026',
+    title: 'Windows Desktop (.exe) Architecture, Native Dialogs & .vsp Projects',
+    summary:
+      'Restructured VocaStudio into a unified Electron + Web codebase ready to compile into a portable Windows .exe and NSIS installer with zero local port or server overhead.',
+    changes: [
+      'Replaced the packaged server requirement with an isolated Electron Main + Preload IPC bridge: Song Link resolution and audio stream fetching execute natively in desktop mode while falling back to web API routes in browsers.',
+      'Added native Windows Open and Save File Explorer dialogs across all synthesizer exports (.svp, .ustx, .vpr, .vsqx, .mid, .midi, .pyscript), MIDI guide imports, and local audio/.lrc loading.',
+      'Introduced portable VocaStudio Project (.vsp) files with File menu integration, Ctrl+O / Ctrl+S / Ctrl+Shift+S shortcuts, and Windows .vsp file association support.',
+      'Configured relative Vite asset bundling (base: "./"), esbuild main/preload CJS compilation, and electron-builder Windows portable + NSIS installer targets.',
+    ],
+  },
+  {
+    version: '1.6.0',
+    date: 'Dec 17, 2026',
+    title: 'Zero-AI Harmonic Prosody, Canvas Overhaul & Multi-Provider Song Import',
+    summary:
+      'Removed all cloud AI dependencies, rebuilt the Piano Roll & Web Audio engine for ultra-low-spec devices, and introduced the multi-provider Song Import tab with deterministic YIN DSP vocal pitch copying.',
+    changes: [
+      'Added Song Import tab: resolve song URLs or Artist–Title queries across Spotify, Apple Music, YouTube, SoundCloud, Bandcamp, Deezer, Tidal, Audiomack, Vimeo, Archive.org, Genius, LRCLIB, or direct audio/.lrc links (plus local audio & .lrc upload).',
+      'Built an in-browser YIN F0 Vocal Pitch Tracker with 8–11kHz vocal bandpass filtering, octave-jump median smoothing, micro-contour & vibrato extraction, and automatic BPM estimation to copy real vocal melodies onto any lyric set.',
+      'Rebuilt the Piano Roll & Automation Lane onto viewport-culled HTML5 <canvas> layers with a decoupled rAF playhead, E2–E6 range expansion, and a 180ms lookahead Web Audio scheduler + Eco Mode.',
+      'Upgraded deterministic phrasing to the VocaStudio Harmonic Prosody & Contour algorithm and fixed numeric input clamping, SynthV NaN curve safety, and VSQx/OpenUTAU edge cases.',
+    ],
+  },
+  {
+    version: '1.5.3',
+    date: 'Dec 3, 2026',
+    title: 'OpenUTAU .ustx Import Fix & Synthesizer V Audible JP Export',
+    summary:
+      'Fixed OpenUTAU .ustx deserialization errors on import and resolved silent audio when exporting Japanese arrangements to Synthesizer V (.svp).',
+    changes: [
+      'Fixed Synthesizer V (.svp) voicing curve default from 0 (muted) to 1.0 (fully voiced), restored genuine SynthV database metadata on cross-exports, and normalized Japanese notes to Hiragana with clean G2P/languageOverride handling.',
+      'Fixed OpenUTAU (.ustx) YAML schema compatibility: replaced legacy note_expressions with phoneme_expressions + phoneme_overrides, emitted explicit [] for empty curves/notes/wave_parts so YamlDotNet never reads nulls, and removed deprecated root timing keys.',
+      'Switched default exported .ustx track setup to OpenUtau.Core.DefaultPhonemizer + CLASSIC renderer with cross-engine lane curve mapping (pitd, tenc, brec, genc, dyn) and Kanji-to-Kana adaptation so projects open error-free before assigning local voicebanks.',
+    ],
+  },
+  {
+    version: '1.5.2',
+    date: 'Dec 1, 2026',
+    title: 'Piapro Studio Locked VSQx Phonemes & Full Yamaha EN X-SAMPA',
+    summary:
+      'Fixed English pronunciation loss in Piapro Studio by locking exported .vsqx phoneme tags (<p lock="1">) and expanding Yamaha English X-SAMPA centering diphthongs and rhotics.',
+    changes: [
+      'Added lock="1" on every <p> phoneme tag in exported .vsqx files so Piapro Studio and VOCALOID4 preserve exported pronunciations verbatim instead of stripping or overwriting split syllables.',
+      'Collapsed English vowel+R sequences into authentic Yamaha EN X-SAMPA centering diphthongs (e.g. "there" -> D e@, "here" -> h I@, "more" -> m O@, "your" -> j U@, "star" -> s t Q@) and mapped short open vowels to Q.',
+      'Removed invalid ARPAbet fallback leakage ("ax" -> "@") and enforced strict post-conversion validation against the official Yamaha EN/JP X-SAMPA inventory.',
+      'Cross-synthesizer .vsqx exports from SynthV, OpenUTAU, or Vocaloid 5–7 automatically translate notes into valid locked Yamaha X-SAMPA before writing XML.',
+    ],
+  },
+  {
+    version: '1.5.1',
+    date: 'Dec 1, 2026',
+    title: 'Engine-Exact Vocal Phonetic Parser & Voicebank Block Splitting',
+    summary:
+      'Adapted syllable/mora block splitting and phonetic transcription directly to each targeted synthesizer and voicebank so Piapro Studio, Vocaloid, Synthesizer V, and OpenUTAU pronounce every lyric cleanly offline.',
+    changes: [
+      'Added full Yamaha X-SAMPA phonetic encoding for Piapro Studio and Vocaloid 4–7 (EN & JP), preserving braces and X-SAMPA symbols cleanly in exported .vsqx and .vpr files.',
+      'Japanese-only voicebanks (Hatsune Miku V4X, Kagamine Rin, v flower V4, Defoko, Momone Momo, Adachi Rei, Kasane Teto UTAU, Mai, Haruka, Kaori, Ken) automatically transliterate and split English lyrics into pronounceable Japanese Hiragana mora blocks.',
+      'English-capable Piapro/Vocaloid voicebanks simplify heavy multi-consonant codas cleanly for diphone compatibility and enforce minimum duration floors.',
+      'Added SynthV ARPAbet/Romaji formatting, OpenUTAU contextual VCV alias chaining (- さ, a く), Defoko 1.5-beat sample length limits, and lossless round-trip adaptation when switching engines or voicebanks.',
+    ],
+  },
+  {
+    version: '1.5.0',
+    date: 'Dec 1, 2026',
+    title: 'Instant Deterministic Vocal Placement & MIDI Melody Engine',
+    summary:
+      'Replaced cloud AI generation with a 100% instant, zero-latency deterministic vocal block placement and curve synthesis engine featuring contour presets and Standard MIDI guide import.',
+    changes: [
+      'Replaced all Gemini AI calls with instant local syllable/mora segmentation (English vowel-cluster splitting + Japanese Hiragana/Katakana/Romaji mora parsing) with zero network latency or quota limits.',
+      'Added Vocal Placement Rules: 5 scale-locked Melodic Contours (Arch Phrase, Ascending Chorus, Stepwise Lyrical, Syncopated Pop Hook, Steady/Talk-Sing), 4 Rhythmic Densities, and configurable Auto-Breath markers.',
+      'Added in-browser .mid / .midi melody import: snaps 100% of tokenized syllables directly onto imported MIDI guide pitches and timing while adapting pitch range to the active Target Voicebank.',
+      'Instant Recalibrate now drives all cross-synthesizer and voicebank parameter translations cleanly offline.',
+    ],
+  },
+  {
+    version: '1.4.3',
+    date: 'Dec 1, 2026',
+    title: 'Flash Lite Primary Routing, Single-Pass Phrasing & Instant Calibration',
+    summary:
+      'Prioritized fast Flash Lite routing with quota cooldown protection, expanded single-pass lyric coverage to 16 lines, and made synthesizer/voicebank recalibration instantaneous with optional AI polish.',
+    changes: [
+      'Switched default phrasing generation to Flash Lite (minimal thinking) with fast 1-retry failover and automatic 429 quota cooldown so requests no longer stall retrying an exhausted model.',
+      'Expanded single-pass arrangement to 16 lines / 160 tokens per request, cutting API calls and latency significantly on full verses and choruses.',
+      'Added Instant Recalibrate: switching Target Synthesizers or Voicebanks immediately translates automation curves, folds out-of-range notes, and updates official voicebank settings locally in <20ms.',
+      'Kept optional AI Polish Curves in the Tuning panel for on-demand cloud refinement of syllable phrasing nuances.',
+    ],
+  },
+  {
+    version: '1.4.2',
+    date: 'Dec 1, 2026',
+    title: 'Dynamic Target Voicebanks, Resilient Retry & Flash Lite Fallback',
+    summary:
+      'Added engine-synced Target Voicebank selection driven by official vocal parameters, automatic exponential-backoff retries with Flash Lite fallback on 503 demand spikes, and one-click retry recovery.',
+    changes: [
+      'Added a dynamic Target Voicebank selector synced to each synthesizer (SOLARIA, Kasane Teto, Eleanor Forte, Defoko, Momone Momo, Adachi Rei, Amy/Chris/Kaori/Ken, Haruka/Sarah/Akito/Allen, v flower V4, Hatsune Miku V4X, Megurine Luka V4X, and more).',
+      'Generation and Piano Roll range indicators now enforce each voicebank’s official vocal pitch range, tempo sweet spot, and signature parameter traits (Vocal Modes, EVEC, GWL, flags).',
+      'Added exponential-backoff retry and automatic fallback handling whenever cloud endpoints experienced 503 high-demand spikes.',
+      'Optimized multi-section arrangement to balanced 8-line chunks to maintain full-song continuity.',
+      'Replaced raw upstream JSON errors with readable studio alerts featuring a one-click Retry button.',
+    ],
+  },
+  {
+    version: '1.4.1',
+    date: 'Nov 30, 2026',
+    title: 'Classic Piano Keys, VSQx/VPR Fixes, MIDI Export & Full-Song Chunking',
+    summary:
+      'Styled the piano roll with classic labeled white/black keys, fixed .vsqx/.vpr imports for Vocaloid 4/6 & Piapro Studio, added .mid/.midi exports, and enabled full-song lyric arrangement past bar 17.',
+    changes: [
+      'Styled Piano Roll keys with classic ivory white and piano-black colors, full note labels (C3–C6) on every key, and expanded visible range to MIDI 48–84.',
+      'Rebuilt .vsqx (strict Yamaha VSQ4 schema with vVoiceTable, mixer, sPlug, pStyle, singer, valid single-letter CC codes) and hardened .vpr for Vocaloid 4/5/6/7 and Piapro Studio.',
+      'Added automatic multi-chunk lyric arrangement so 100% of imported verses, choruses, and bridges arrange seamlessly end-to-end.',
+      'Added Standard MIDI (.mid) and Clean MIDI (.midi) directly in the cross-format export grid with Note-Off collision protection and Time Signature meta-events.',
+      'Widened timeline zoom-out (down to 24 px/beat) and added progressive Web Audio node cleanup with 3/4 and 6/8 metronome support.',
+    ],
+  },
+  {
+    version: '1.4.0',
+    date: 'Nov 30, 2026',
+    title: 'VocaStudio Rebrand, 7-Synth Support & Windows Shortcuts',
+    summary:
+      'Expanded preset compatibility to 7 vocal synthesizers, added universal cross-format exports, and introduced full Windows DAW keyboard shortcuts with 50-step Undo/Redo.',
+    changes: [
+      'Rebranded to VocaStudio with the installed version displayed cleanly in the top studio bar.',
+      'Added OpenUTAU (.ustx YAML) with DiffSinger AI, Classic VCV, and English ARPAsing modes.',
+      'Added Vocaloid 5 (Attack/Release, Exciter, Air, Character) and Vocaloid 7 (Next-Gen Neural AI) presets.',
+      'Unlocked cross-synthesizer exports (.svp, .ustx, .vpr, .vsqx, .mid, .pyscript) regardless of active preset.',
+      'Added Windows keyboard shortcuts: Ctrl+Z Undo, Ctrl+Y / Ctrl+Shift+Z Redo, Space Play/Pause, Delete, Arrow pitch/beat nudge, Ctrl+D Duplicate, and Ctrl+S Save.',
+    ],
+  },
+  {
+    version: '1.3.0',
+    date: 'Nov 30, 2026',
+    title: 'FL Studio Piano Roll Script & Native Bridge',
+    summary:
+      'Added direct FL Studio 21.1+ Piano Roll Python script (.pyscript) generation and Fruity HTML NoteBook launcher support.',
+    changes: [
+      'Exports flpianoroll scripts with exact PPQ tick calculation, consonant pre-attack offsets, and color-coded breath markers.',
+      'Added the FL Bridge drawer for docking inside FL Studio via Fruity HTML NoteBook.',
+      'Added a compact Patch Notes tab in the right studio panel for quick release tracking.',
+    ],
+  },
+  {
+    version: '1.2.0',
+    date: 'Nov 24, 2026',
+    title: 'Engine-Specific Parameter & Tuning Engine',
+    summary:
+      'Separated tuning intelligence into distinct parameter models for Synthesizer V, Vocaloid 6, Vocaloid 4, and Piapro Studio.',
+    changes: [
+      'Synthesizer V: Pitch Deviation, Loudness, Tension, Breathiness, Tone Shift, and Mouth Opening.',
+      'Vocaloid 6: VOCALOID:AI Direction, Air, Formant, Character, DYN, and PIT lanes.',
+      'Vocaloid 4 & Piapro Studio: DYN, PIT, VEL, BRE, CLE/GWL, OPE, and per-note EVEC tags.',
+    ],
+  },
+  {
+    version: '1.1.0',
+    date: 'Nov 18, 2026',
+    title: 'Bilingual EN/JP Phrasing & Web Audio Audition',
+    summary:
+      'Introduced English syllable + Japanese mora segmentation and real-time formant-filtered pitch-curve playback.',
+    changes: [
+      'Automatic breath pause insertion ("br") and consonant anticipation timing (-15ms to -45ms).',
+      'Live SVG pitch curve overlay with scoop, overshoot, glissando, and vibrato shapes.',
+      'Built-in Web Audio dual-oscillator vocal formant preview with quarter-beat metronome.',
+    ],
+  },
+];
+
+export const APP_VERSION = PATCH_NOTES[0].version;
