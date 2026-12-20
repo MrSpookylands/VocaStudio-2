@@ -71,7 +71,7 @@ jobs:
         env:
           CSC_IDENTITY_AUTO_DISCOVERY: 'false'
         run: |
-          npx electron-builder --win --x64 --dir
+          npx electron-builder --win --x64 --dir --publish never
           node scripts/prepare-github-release.mjs
 
       - name: Build Windows portable and NSIS installer executables
@@ -79,7 +79,7 @@ jobs:
         env:
           CSC_IDENTITY_AUTO_DISCOVERY: 'false'
         run: |
-          npx electron-builder --win portable nsis --x64
+          npx electron-builder --win portable nsis --x64 --publish never
 
       - name: Build VocaStudio.vst3 Windows x64 plugin
         shell: pwsh
