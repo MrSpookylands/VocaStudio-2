@@ -50,8 +50,10 @@ export interface DesktopUpdateStateSnapshot {
   error: string | null;
   isPortableWritable: boolean;
   isPortableExecutable: boolean;
+  isRunningFromTempZip?: boolean;
   portableExePath: string | null;
   lastUpdateLogPath: string | null;
+  recentLogLines?: string[];
   settings: DesktopUpdaterSettings;
   justUpdatedFromVersion: string | null;
   lastNotice: string | null;

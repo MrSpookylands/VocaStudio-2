@@ -5,6 +5,8 @@ import {
   ChevronDown,
   ChevronUp,
   Download,
+  FileText,
+  FolderOpen,
   Loader2,
   RefreshCw,
   RotateCw,
@@ -34,6 +36,7 @@ export function DesktopUpdaterPanel({
 }: DesktopUpdaterPanelProps) {
   const [updater, setUpdater] = useState<DesktopUpdateStateSnapshot | null>(null);
   const [showSettings, setShowSettings] = useState(false);
+  const [showLog, setShowLog] = useState(false);
   const [webUrlInput, setWebUrlInput] = useState('');
   const [githubRepoInput, setGithubRepoInput] = useState('');
   const [autoCheckInput, setAutoCheckInput] = useState(true);
@@ -79,6 +82,7 @@ export function DesktopUpdaterPanel({
   const isDownloading = status === 'downloading' || status === 'verifying';
   const isReadyToInstall = status === 'ready-to-install';
   const isAvailable = status === 'available' || isReadyToInstall || isDownloading;
+  const recentLogLines = updater?.recentLogLines || [];
   const sourceLabel =
     updater?.sourceUsed === 'github'
       ? 'GitHub Releases'
@@ -142,13 +146,33 @@ export function DesktopUpdaterPanel({
       const res = await api.installUpdateAndRestart();
       if (!res.ok) {
         setApplyingUpdate(false);
-        setInstallError(res.error || 'Unable to launch Windows update helper.');
+        setInstallError(res.error || 'Unable to launch Windows updater window.');
+        setShowLog(true);
       }
     } catch (err) {
       setApplyingUpdate(false);
       setInstallError(
-        err instanceof Error ? err.message : 'Unable to launch Windows update helper.'
+        err instanceof Error ? err.message : 'Unable to launch Windows updater window.'
       );
+      setShowLog(true);
+    }
+  };
+
+  const handleOpenUpdateLog = async () => {
+    const api = window.vocastudioDesktop;
+    if (!api?.openUpdateLog) return;
+    const res = await api.openUpdateLog();
+    if (!res.ok) {
+      onNotify(res.error || 'Unable to open update log.');
+    }
+  };
+
+  const handleOpenUpdatesFolder = async () => {
+    const api = window.vocastudioDesktop;
+    if (!api?.openUpdatesFolder) return;
+    const res = await api.openUpdatesFolder();
+    if (!res.ok) {
+      onNotify(res.error || 'Unable to open updates folder.');
     }
   };
 
@@ -230,7 +254,7 @@ export function DesktopUpdaterPanel({
                 : status === 'up-to-date'
                 ? 'Up to date'
                 : status === 'error'
-                ? 'Update check failed'
+                ? 'Update needs attention'
                 : 'Native desktop active'}
             </span>
           </div>
@@ -265,6 +289,12 @@ export function DesktopUpdaterPanel({
               Successfully updated from v{updater.justUpdatedFromVersion} to v{installedVersion}.
             </p>
           )}
+
+        {updater?.isRunningFromTempZip && (
+          <p className="text-[11px] text-[#F59E0B] bg-[#F59E0B]/10 border border-[#F59E0B]/30 rounded px-2.5 py-1.5 leading-relaxed">
+            VocaStudio is running from a temporary ZIP preview folder. Extract VocaStudio-Windows-x64.zip to Desktop or Documents before applying updates.
+          </p>
+        )}
 
         {available && available.releaseNotes.length > 0 && (
           <ul className="space-y-1 pt-2 border-t border-[#242D3D] text-[11px] text-[#CBD5E1]">
@@ -327,7 +357,7 @@ export function DesktopUpdaterPanel({
               ) : (
                 <RotateCw className="w-3.5 h-3.5 shrink-0" />
               )}
-              <span>{applyingUpdate ? 'Applying & Restarting...' : 'Restart & Apply'}</span>
+              <span>{applyingUpdate ? 'Launching Updater...' : 'Restart & Apply'}</span>
             </button>
           ) : isDownloading ? (
             <button
@@ -359,6 +389,49 @@ export function DesktopUpdaterPanel({
             <span>Check Now</span>
           </button>
         </div>
+
+        {/* Update Diagnostics & Log Controls */}
+        {(updater?.lastUpdateLogPath || recentLogLines.length > 0) && (
+          <div className="pt-2 border-t border-[#242D3D] space-y-2">
+            <div className="flex flex-wrap items-center gap-2">
+              {recentLogLines.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setShowLog((v) => !v)}
+                  className="text-[11px] font-medium text-[#94A3B8] hover:text-[#F1F5F9] flex items-center gap-1 cursor-pointer"
+                >
+                  <FileText className="w-3 h-3 text-[#38BDF8]" />
+                  <span>{showLog ? 'Hide Log' : 'View Log'}</span>
+                </button>
+              )}
+              {window.vocastudioDesktop?.openUpdateLog && (
+                <button
+                  type="button"
+                  onClick={() => void handleOpenUpdateLog()}
+                  className="text-[11px] font-medium text-[#94A3B8] hover:text-[#38BDF8] cursor-pointer"
+                >
+                  Open Log File
+                </button>
+              )}
+              {window.vocastudioDesktop?.openUpdatesFolder && (
+                <button
+                  type="button"
+                  onClick={() => void handleOpenUpdatesFolder()}
+                  className="text-[11px] font-medium text-[#94A3B8] hover:text-[#38BDF8] flex items-center gap-1 cursor-pointer"
+                >
+                  <FolderOpen className="w-3 h-3" />
+                  <span>Open Updates Folder</span>
+                </button>
+              )}
+            </div>
+
+            {showLog && recentLogLines.length > 0 && (
+              <pre className="p-2 rounded bg-[#0B0E14] border border-[#242D3D] text-[10px] font-mono text-[#CBD5E1] whitespace-pre-wrap break-all max-h-36 overflow-y-auto leading-relaxed">
+                {recentLogLines.join('\n')}
+              </pre>
+            )}
+          </div>
+        )}
       </div>
 
       {/* Collapsible Update Sources Settings */}

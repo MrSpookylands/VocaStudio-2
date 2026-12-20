@@ -89,6 +89,8 @@ export interface VocaStudioDesktopAPI {
   downloadUpdate: () => Promise<DesktopUpdateStateSnapshot>;
   cancelUpdateDownload: () => Promise<DesktopUpdateStateSnapshot>;
   installUpdateAndRestart: () => Promise<{ ok: boolean; error?: string }>;
+  openUpdateLog?: () => Promise<{ ok: boolean; error?: string }>;
+  openUpdatesFolder?: () => Promise<{ ok: boolean; error?: string }>;
   saveUpdaterSettings: (
     patch: Partial<Pick<DesktopUpdaterSettings, 'webBaseUrl' | 'githubRepo' | 'autoCheckOnLaunch'>>
   ) => Promise<DesktopUpdateStateSnapshot>;

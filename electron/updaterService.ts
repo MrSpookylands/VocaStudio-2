@@ -1,4 +1,4 @@
-import { app, type BrowserWindow } from 'electron';
+import { app, shell, type BrowserWindow } from 'electron';
 import { spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import fsSync from 'node:fs';
@@ -25,7 +25,7 @@ interface PersistedUpdaterFile extends DesktopUpdaterSettings {
   pendingTargetVersion?: string | null;
 }
 
-interface UpdateApplyConfig {
+export interface UpdateApplyConfig {
   targetPid: number;
   installDir: string;
   exePath: string;
@@ -33,10 +33,13 @@ interface UpdateApplyConfig {
   mode: 'patch' | 'full' | 'portable';
   payloadPath: string;
   expectedSha256: string;
+  expectedSizeBytes: number;
   targetVersion: string;
   previousVersion: string;
   logPath: string;
   resultPath: string;
+  startedFlagPath: string;
+  updatesDir: string;
 }
 
 interface UpdateApplyResult {
@@ -53,6 +56,9 @@ const DOWNLOAD_TIMEOUT_MS = 10 * 60 * 1000;
 const MAX_MANIFEST_BYTES = 1024 * 1024; // 1 MB
 const MAX_PATCH_BYTES = 50 * 1024 * 1024; // 50 MB safety cap for app.asar
 const MAX_ZIP_BYTES = 600 * 1024 * 1024; // 600 MB safety cap for full zip / portable exe
+const HANDSHAKE_PRIMARY_TIMEOUT_MS = 4_000;
+const HANDSHAKE_FALLBACK_TIMEOUT_MS = 5_000;
+const HANDSHAKE_POLL_INTERVAL_MS = 150;
 
 function getBakedDefaultWebUrl(): string {
   const envUrl = process.env.VOCASTUDIO_DEFAULT_WEB_URL || '';
@@ -80,22 +86,64 @@ function getApplyResultPath(): string {
   return path.join(getUpdatesDir(), 'apply-update-result.json');
 }
 
+function getApplyStartedFlagPath(): string {
+  return path.join(getUpdatesDir(), 'apply-update-started.flag');
+}
+
 function getPortableExePath(): string | null {
   const raw = (process.env.PORTABLE_EXECUTABLE_FILE || '').trim();
   if (!raw || !raw.toLowerCase().endsWith('.exe')) return null;
   return path.resolve(raw);
 }
 
-function getWindowsPowerShellPath(): string {
+function getWindowsSystemExe(name: string): string {
   const systemRoot = process.env.SystemRoot || 'C:\\Windows';
-  const fullPath = path.join(
-    systemRoot,
-    'System32',
-    'WindowsPowerShell',
-    'v1.0',
-    'powershell.exe'
+  const fullPath = path.join(systemRoot, 'System32', name);
+  return fsSync.existsSync(fullPath) ? fullPath : name;
+}
+
+export function isRunningFromTempZipPath(exePath: string): boolean {
+  const normalized = exePath.replace(/\//g, '\\').toLowerCase();
+  if (!normalized) return false;
+  return (
+    /\\temp\\temp\d+_.*\.zip\\/i.test(normalized) ||
+    /\\temp\\rar\$/i.test(normalized) ||
+    /\\temp\\7zo/i.test(normalized) ||
+    /\\temp\\wz[0-9a-f]{4}/i.test(normalized) ||
+    /\\inetcache\\/i.test(normalized)
   );
-  return fsSync.existsSync(fullPath) ? fullPath : 'powershell.exe';
+}
+
+function sanitizeVersionToken(raw: string): string {
+  return String(raw || '')
+    .trim()
+    .replace(/^v/i, '')
+    .replace(/[^0-9A-Za-z._-]/g, '')
+    .slice(0, 32);
+}
+
+function sanitizeConfigLine(raw: string): string {
+  return String(raw || '').replace(/[\r\n]/g, '').trim();
+}
+
+export function serializeUpdateApplyConfig(cfg: UpdateApplyConfig): string {
+  const lines = [
+    String(Math.max(0, Math.floor(cfg.targetPid))),
+    sanitizeConfigLine(cfg.installDir).replace(/[\\/]+$/, ''),
+    sanitizeConfigLine(cfg.exePath),
+    sanitizeConfigLine(cfg.portableExePath || ''),
+    cfg.mode,
+    sanitizeConfigLine(cfg.payloadPath),
+    sanitizeConfigLine(cfg.expectedSha256).toLowerCase(),
+    String(Math.max(0, Math.floor(cfg.expectedSizeBytes))),
+    sanitizeVersionToken(cfg.targetVersion),
+    sanitizeVersionToken(cfg.previousVersion),
+    sanitizeConfigLine(cfg.logPath),
+    sanitizeConfigLine(cfg.resultPath),
+    sanitizeConfigLine(cfg.startedFlagPath),
+    sanitizeConfigLine(cfg.updatesDir).replace(/[\\/]+$/, ''),
+  ];
+  return lines.join('\r\n') + '\r\n';
 }
 
 function isDirWritable(dirPath: string): boolean {
@@ -113,260 +161,361 @@ function isDirWritable(dirPath: string): boolean {
   }
 }
 
-export function buildPowerShellSwapScript(): string {
+/**
+ * Generates an ASCII-safe, PowerShell-free Windows batch updater helper.
+ * Reads configuration line-by-line via `set /p` with delayed expansion disabled
+ * so spaces, parentheses, and `&` characters in user folder paths are preserved safely.
+ */
+export function buildWindowsCmdUpdaterScript(): string {
   return [
-    'param(',
-    '  [string]$ConfigPath = $env:VOCASTUDIO_UPDATE_CONFIG',
+    '@echo off',
+    'setlocal DisableDelayedExpansion',
+    'title VocaStudio Updater',
+    'color 0F',
+    '',
+    'set "CFG_FILE=%~1"',
+    'if "%CFG_FILE%"=="" set "CFG_FILE=%~dp0apply-update-config.txt"',
+    'if not exist "%CFG_FILE%" (',
+    '  echo [ERROR] Update configuration file not found:',
+    '  echo   %CFG_FILE%',
+    '  echo.',
+    '  pause',
+    '  exit /b 10',
     ')',
-    '$ErrorActionPreference = "Stop"',
-    'if (-not $ConfigPath -or -not (Test-Path -LiteralPath $ConfigPath)) {',
-    '  Write-Error "Missing update config path."',
-    '  exit 10',
-    '}',
-    '$cfg = Get-Content -LiteralPath $ConfigPath -Raw -Encoding UTF8 | ConvertFrom-Json',
-    '$logPath = [string]$cfg.logPath',
-    '$resultPath = [string]$cfg.resultPath',
-    'function Write-Log([string]$msg) {',
-    '  $ts = (Get-Date).ToString("o")',
-    '  $line = "[$ts] $msg"',
-    '  try { Add-Content -LiteralPath $logPath -Value $line -Encoding UTF8 } catch {}',
-    '}',
-    'function Write-Result([bool]$ok, [string]$message) {',
-    '  $obj = @{',
-    '    ok = $ok',
-    '    mode = [string]$cfg.mode',
-    '    targetVersion = [string]$cfg.targetVersion',
-    '    previousVersion = [string]$cfg.previousVersion',
-    '    message = $message',
-    '    timestamp = (Get-Date).ToString("o")',
-    '  }',
-    '  try { $obj | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $resultPath -Encoding UTF8 } catch {}',
-    '}',
-    'function Invoke-WithRetry([string]$label, [scriptblock]$action, [int]$maxAttempts = 30, [int]$delayMs = 400) {',
-    '  for ($i = 1; $i -le $maxAttempts; $i++) {',
-    '    try {',
-    '      & $action',
-    '      return',
-    '    } catch {',
-    '      if ($i -eq $maxAttempts) {',
-    '        throw "$label failed after $maxAttempts attempts: $($_.Exception.Message)"',
-    '      }',
-    '      if ($i -eq 1 -or ($i % 5) -eq 0) {',
-    '        Write-Log "$label retry $i/$maxAttempts: $($_.Exception.Message)"',
-    '      }',
-    '      Start-Sleep -Milliseconds $delayMs',
-    '    }',
-    '  }',
-    '}',
-    'function Launch-App([string]$exe, [string]$workDir) {',
-    '  Write-Log "Launching updated app: $exe (cwd: $workDir)"',
-    '  try {',
-    '    Start-Process -FilePath $exe -WorkingDirectory $workDir | Out-Null',
-    '    return',
-    '  } catch {',
-    '    Write-Log "Start-Process failed ($($_.Exception.Message)); falling back to explorer.exe"',
-    '  }',
-    '  try {',
-    '    Start-Process -FilePath "explorer.exe" -ArgumentList (\'"\' + $exe + \'"\') | Out-Null',
-    '  } catch {',
-    '    Write-Log "explorer.exe launch fallback failed: $($_.Exception.Message)"',
-    '  }',
-    '}',
-    '$targetPid = [int]$cfg.targetPid',
-    '$installDir = [IO.Path]::GetFullPath([string]$cfg.installDir).TrimEnd("\\")',
-    '$exePath = [string]$cfg.exePath',
-    '$portableExePath = [string]$cfg.portableExePath',
-    '$mode = [string]$cfg.mode',
-    '$payloadPath = [string]$cfg.payloadPath',
-    '$expectedSha = ([string]$cfg.expectedSha256).ToLowerInvariant()',
-    '$launchExe = if ($mode -eq "portable" -and $portableExePath) { $portableExePath } else { $exePath }',
-    '$launchDir = [IO.Path]::GetDirectoryName($launchExe)',
-    'Write-Log "=== VocaStudio updater started (mode=$mode, from=$($cfg.previousVersion) -> $($cfg.targetVersion)) ==="',
-    'Write-Log "installDir=$installDir payload=$payloadPath launchExe=$launchExe"',
-    '$deadline = (Get-Date).AddSeconds(30)',
-    'while ((Get-Process -Id $targetPid -ErrorAction SilentlyContinue) -and ((Get-Date) -lt $deadline)) {',
-    '  Start-Sleep -Milliseconds 250',
-    '}',
-    'if ($mode -ne "portable") {',
-    '  $installPrefix = $installDir + "\\"',
-    '  $subDeadline = (Get-Date).AddSeconds(12)',
-    '  while ((Get-Date) -lt $subDeadline) {',
-    '    $running = @(Get-Process -ErrorAction SilentlyContinue | Where-Object {',
-    '      try {',
-    '        $p = $_.Path',
-    '        $p -and $p.StartsWith($installPrefix, [System.StringComparison]::OrdinalIgnoreCase)',
-    '      } catch { $false }',
-    '    })',
-    '    if ($running.Count -eq 0) { break }',
-    '    if ((Get-Date) -ge $subDeadline.AddSeconds(-4)) {',
-    '      foreach ($proc in $running) {',
-    '        Write-Log "Stopping lingering app subprocess PID=$($proc.Id) ($($proc.ProcessName))"',
-    '        try { Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue } catch {}',
-    '      }',
-    '    }',
-    '    Start-Sleep -Milliseconds 300',
-    '  }',
-    '} else {',
-    '  # Give the NSIS portable wrapper a moment to clean up %TEMP%',
-    '  Start-Sleep -Milliseconds 900',
-    '}',
-    'Start-Sleep -Milliseconds 350',
-    'if (-not (Test-Path -LiteralPath $payloadPath)) {',
-    '  Write-Log "ERROR: Staged payload not found: $payloadPath"',
-    '  Write-Result $false "Staged update payload was missing before apply."',
-    '  if (Test-Path -LiteralPath $launchExe) { Launch-App $launchExe $launchDir }',
-    '  exit 1',
-    '}',
-    '$actualHash = (Get-FileHash -LiteralPath $payloadPath -Algorithm SHA256).Hash.ToLowerInvariant()',
-    'if ($actualHash -ne $expectedSha) {',
-    '  Write-Log "ERROR: SHA-256 mismatch expected=$expectedSha actual=$actualHash"',
-    '  Write-Result $false "SHA-256 verification failed before applying update."',
-    '  if (Test-Path -LiteralPath $launchExe) { Launch-App $launchExe $launchDir }',
-    '  exit 2',
-    '}',
-    'try { Unblock-File -LiteralPath $payloadPath -ErrorAction SilentlyContinue } catch {}',
-    '$resourcesDir = Join-Path $installDir "resources"',
-    '$asarPath = Join-Path $resourcesDir "app.asar"',
-    '$backupAsar = Join-Path $resourcesDir "app.asar.bak"',
-    '$stagingAsar = Join-Path $resourcesDir "app.asar.staging"',
-    '$backupExe = ""',
-    'try {',
-    '  if ($mode -eq "patch") {',
-    '    if (-not (Test-Path -LiteralPath $resourcesDir)) {',
-    '      throw "Resources folder not found at $resourcesDir"',
-    '    }',
-    '    Write-Log "Staging app.asar patch..."',
-    '    Invoke-WithRetry "Copy staging app.asar" {',
-    '      Copy-Item -LiteralPath $payloadPath -Destination $stagingAsar -Force',
-    '    }',
-    '    try { Unblock-File -LiteralPath $stagingAsar -ErrorAction SilentlyContinue } catch {}',
-    '    if (Test-Path -LiteralPath $asarPath) {',
-    '      Invoke-WithRetry "Backup app.asar" {',
-    '        Copy-Item -LiteralPath $asarPath -Destination $backupAsar -Force',
-    '      }',
-    '    }',
-    '    Write-Log "Swapping resources/app.asar..."',
-    '    Invoke-WithRetry "Swap app.asar" {',
-    '      try {',
-    '        Move-Item -LiteralPath $stagingAsar -Destination $asarPath -Force',
-    '      } catch {',
-    '        Copy-Item -LiteralPath $stagingAsar -Destination $asarPath -Force',
-    '        Remove-Item -LiteralPath $stagingAsar -Force -ErrorAction SilentlyContinue',
-    '      }',
-    '    }',
-    '    $installedHash = (Get-FileHash -LiteralPath $asarPath -Algorithm SHA256).Hash.ToLowerInvariant()',
-    '    if ($installedHash -ne $expectedSha) {',
-    '      throw "Installed app.asar hash mismatch after swap ($installedHash != $expectedSha)"',
-    '    }',
-    '    Remove-Item -LiteralPath $payloadPath -Force -ErrorAction SilentlyContinue',
-    '    Write-Log "Patch applied and verified successfully."',
-    '  } elseif ($mode -eq "portable") {',
-    '    if (-not $portableExePath) { throw "Portable executable path was not provided." }',
-    '    $portableDir = [IO.Path]::GetDirectoryName($portableExePath)',
-    '    $portableName = [IO.Path]::GetFileName($portableExePath)',
-    '    $stagingExe = Join-Path $portableDir ("." + $portableName + ".new.tmp")',
-    '    $backupExe = $portableExePath + ".bak"',
-    '    Write-Log "Staging portable executable..."',
-    '    Invoke-WithRetry "Copy staging portable exe" {',
-    '      Copy-Item -LiteralPath $payloadPath -Destination $stagingExe -Force',
-    '    }',
-    '    try { Unblock-File -LiteralPath $stagingExe -ErrorAction SilentlyContinue } catch {}',
-    '    if (Test-Path -LiteralPath $portableExePath) {',
-    '      Invoke-WithRetry "Backup portable exe" {',
-    '        Copy-Item -LiteralPath $portableExePath -Destination $backupExe -Force',
-    '      }',
-    '    }',
-    '    Write-Log "Swapping portable executable..."',
-    '    Invoke-WithRetry "Swap portable exe" {',
-    '      try {',
-    '        Move-Item -LiteralPath $stagingExe -Destination $portableExePath -Force',
-    '      } catch {',
-    '        Copy-Item -LiteralPath $stagingExe -Destination $portableExePath -Force',
-    '        Remove-Item -LiteralPath $stagingExe -Force -ErrorAction SilentlyContinue',
-    '      }',
-    '    }',
-    '    $installedExeHash = (Get-FileHash -LiteralPath $portableExePath -Algorithm SHA256).Hash.ToLowerInvariant()',
-    '    if ($installedExeHash -ne $expectedSha) {',
-    '      throw "Installed portable exe hash mismatch after swap."',
-    '    }',
-    '    Remove-Item -LiteralPath $payloadPath -Force -ErrorAction SilentlyContinue',
-    '    Write-Log "Portable executable updated and verified successfully."',
-    '  } else {',
-    '    Add-Type -AssemblyName System.IO.Compression.FileSystem',
-    '    $extractRoot = Join-Path ([IO.Path]::GetDirectoryName($payloadPath)) ("extract-" + [Guid]::NewGuid().ToString("N"))',
-    '    New-Item -ItemType Directory -Path $extractRoot -Force | Out-Null',
-    '    $extractFull = [IO.Path]::GetFullPath($extractRoot).TrimEnd("\\") + "\\"',
-    '    Write-Log "Extracting full update zip..."',
-    '    $zip = [IO.Compression.ZipFile]::OpenRead($payloadPath)',
-    '    try {',
-    '      foreach ($entry in $zip.Entries) {',
-    '        $destPath = [IO.Path]::GetFullPath((Join-Path $extractRoot $entry.FullName))',
-    '        if (-not $destPath.StartsWith($extractFull, [System.StringComparison]::OrdinalIgnoreCase)) {',
-    '          throw "Unsafe archive path detected."',
-    '        }',
-    '        if ($entry.FullName.EndsWith("/") -or $entry.FullName.EndsWith("\\")) {',
-    '          New-Item -ItemType Directory -Path $destPath -Force | Out-Null',
-    '        } else {',
-    '          $parent = [IO.Path]::GetDirectoryName($destPath)',
-    '          if ($parent -and -not (Test-Path -LiteralPath $parent)) {',
-    '            New-Item -ItemType Directory -Path $parent -Force | Out-Null',
-    '          }',
-    '          [IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $destPath, $true)',
-    '        }',
-    '      }',
-    '    } finally {',
-    '      $zip.Dispose()',
-    '    }',
-    '    $sourceRoot = $extractRoot',
-    '    if (-not (Test-Path -LiteralPath (Join-Path $sourceRoot "VocaStudio.exe"))) {',
-    '      $subDir = Get-ChildItem -LiteralPath $extractRoot -Directory | Where-Object { Test-Path -LiteralPath (Join-Path $_.FullName "VocaStudio.exe") } | Select-Object -First 1',
-    '      if (-not $subDir) { throw "VocaStudio.exe not found in extracted update archive." }',
-    '      $sourceRoot = $subDir.FullName',
-    '    }',
-    '    if (Test-Path -LiteralPath $asarPath) {',
-    '      Invoke-WithRetry "Backup app.asar" {',
-    '        Copy-Item -LiteralPath $asarPath -Destination $backupAsar -Force',
-    '      }',
-    '    }',
-    '    Write-Log "Copying updated files from $sourceRoot to $installDir..."',
-    '    $srcTrim = [IO.Path]::GetFullPath($sourceRoot).TrimEnd("\\")',
-    '    $allFiles = Get-ChildItem -LiteralPath $sourceRoot -Recurse -File',
-    '    foreach ($f in $allFiles) {',
-    '      $rel = $f.FullName.Substring($srcTrim.Length).TrimStart("\\", "/")',
-    '      $dst = Join-Path $installDir $rel',
-    '      $dstDir = [IO.Path]::GetDirectoryName($dst)',
-    '      if ($dstDir -and -not (Test-Path -LiteralPath $dstDir)) {',
-    '        New-Item -ItemType Directory -Path $dstDir -Force | Out-Null',
-    '      }',
-    '      Invoke-WithRetry ("Copy " + $rel) {',
-    '        Copy-Item -LiteralPath $f.FullName -Destination $dst -Force',
-    '      }',
-    '      try { Unblock-File -LiteralPath $dst -ErrorAction SilentlyContinue } catch {}',
-    '    }',
-    '    Remove-Item -LiteralPath $extractRoot -Recurse -Force -ErrorAction SilentlyContinue',
-    '    Remove-Item -LiteralPath $payloadPath -Force -ErrorAction SilentlyContinue',
-    '    Write-Log "Full package updated successfully."',
-    '  }',
-    '  Write-Result $true ("Updated to v" + [string]$cfg.targetVersion + ".")',
-    '} catch {',
-    '  $errMsg = $_.Exception.Message',
-    '  Write-Log "ERROR during update apply: $errMsg"',
-    '  try { Remove-Item -LiteralPath $stagingAsar -Force -ErrorAction SilentlyContinue } catch {}',
-    '  if ($mode -eq "portable" -and $backupExe -and (Test-Path -LiteralPath $backupExe)) {',
-    '    Copy-Item -LiteralPath $backupExe -Destination $portableExePath -Force -ErrorAction SilentlyContinue',
-    '  } elseif (Test-Path -LiteralPath $backupAsar) {',
-    '    Copy-Item -LiteralPath $backupAsar -Destination $asarPath -Force -ErrorAction SilentlyContinue',
-    '  }',
-    '  Write-Result $false $errMsg',
-    '  if (Test-Path -LiteralPath $launchExe) { Launch-App $launchExe $launchDir }',
-    '  exit 3',
-    '}',
-    'if (Test-Path -LiteralPath $launchExe) {',
-    '  Launch-App $launchExe $launchDir',
-    '} else {',
-    '  Write-Log "WARNING: Relaunch executable not found: $launchExe"',
-    '}',
-    'exit 0',
+    '',
+    '< "%CFG_FILE%" (',
+    '  set /p "VS_PID="',
+    '  set /p "VS_INSTALL_DIR="',
+    '  set /p "VS_EXE_PATH="',
+    '  set /p "VS_PORTABLE_EXE="',
+    '  set /p "VS_MODE="',
+    '  set /p "VS_PAYLOAD="',
+    '  set /p "VS_EXPECTED_SHA="',
+    '  set /p "VS_EXPECTED_SIZE="',
+    '  set /p "VS_TARGET_VER="',
+    '  set /p "VS_PREV_VER="',
+    '  set /p "VS_LOG="',
+    '  set /p "VS_RESULT="',
+    '  set /p "VS_STARTED="',
+    '  set /p "VS_UPDATES_DIR="',
+    ')',
+    '',
+    'if "%VS_MODE%"=="portable" if not "%VS_PORTABLE_EXE%"=="" (',
+    '  set "VS_LAUNCH_EXE=%VS_PORTABLE_EXE%"',
+    ') else (',
+    '  set "VS_LAUNCH_EXE=%VS_EXE_PATH%"',
+    ')',
+    'for %%I in ("%VS_LAUNCH_EXE%") do set "VS_LAUNCH_DIR=%%~dpI"',
+    'if "%VS_LAUNCH_DIR:~-1%"=="\\" set "VS_LAUNCH_DIR=%VS_LAUNCH_DIR:~0,-1%"',
+    '',
+    'title VocaStudio Updater v%VS_TARGET_VER%',
+    'echo ============================================================',
+    'echo   VocaStudio Updater  (v%VS_PREV_VER% -^> v%VS_TARGET_VER%)',
+    'echo ============================================================',
+    'echo.',
+    '',
+    'if not "%VS_STARTED%"=="" > "%VS_STARTED%" echo STARTED',
+    'if not "%VS_LOG%"=="" (',
+    '  >> "%VS_LOG%" echo [%DATE% %TIME%] === VocaStudio updater started mode=%VS_MODE% from=%VS_PREV_VER% to=%VS_TARGET_VER% ===',
+    '  >> "%VS_LOG%" echo [%DATE% %TIME%] installDir=%VS_INSTALL_DIR%',
+    '  >> "%VS_LOG%" echo [%DATE% %TIME%] payload=%VS_PAYLOAD%',
+    '  >> "%VS_LOG%" echo [%DATE% %TIME%] launchExe=%VS_LAUNCH_EXE%',
+    ')',
+    '',
+    'set "VS_ERR_MSG="',
+    'set "VS_DID_BACKUP=0"',
+    'set "VS_RESOURCES=%VS_INSTALL_DIR%\\resources"',
+    'set "VS_ASAR=%VS_RESOURCES%\\app.asar"',
+    'set "VS_ASAR_BAK=%VS_RESOURCES%\\app.asar.bak"',
+    'set "VS_ASAR_STG=%VS_RESOURCES%\\app.asar.staging"',
+    'set "VS_PORTABLE_BAK=%VS_PORTABLE_EXE%.bak"',
+    'set "VS_PORTABLE_STG=%VS_PORTABLE_EXE%.staging.new"',
+    'set "VS_EXTRACT_DIR=%VS_UPDATES_DIR%\\extract-%VS_TARGET_VER%"',
+    '',
+    'echo [1/5] Waiting for VocaStudio to close...',
+    'set /a VS_WAIT=0',
+    ':wait_pid',
+    'set /a VS_WAIT+=1',
+    'tasklist /FI "PID eq %VS_PID%" /NH 2>NUL | findstr /R /C:" %VS_PID% " >NUL',
+    'if errorlevel 1 goto pid_closed',
+    'if %VS_WAIT% GEQ 60 (',
+    '  if not "%VS_LOG%"=="" >> "%VS_LOG%" echo [%DATE% %TIME%] WARNING: PID %VS_PID% still running after 30s; proceeding with retry loop.',
+    '  goto pid_closed',
+    ')',
+    'ping -n 2 127.0.0.1 >NUL',
+    'goto wait_pid',
+    '',
+    ':pid_closed',
+    'rem Wait briefly so Chromium GPU helpers and Electron single-instance lock release cleanly.',
+    'ping -n 3 127.0.0.1 >NUL',
+    'if not "%VS_LOG%"=="" >> "%VS_LOG%" echo [%DATE% %TIME%] Main process exited; checking staged payload.',
+    '',
+    'if not exist "%VS_PAYLOAD%" (',
+    '  set "VS_ERR_MSG=Staged update file was missing before install."',
+    '  goto fail',
+    ')',
+    '',
+    'call :compute_sha256 "%VS_PAYLOAD%" VS_ACTUAL_SHA',
+    'if defined VS_ACTUAL_SHA (',
+    '  if /I not "%VS_ACTUAL_SHA%"=="%VS_EXPECTED_SHA%" (',
+    '    if not "%VS_LOG%"=="" >> "%VS_LOG%" echo [%DATE% %TIME%] ERROR: Staged SHA-256 mismatch expected=%VS_EXPECTED_SHA% actual=%VS_ACTUAL_SHA%',
+    '    set "VS_ERR_MSG=SHA-256 integrity check failed before applying update."',
+    '    goto fail',
+    '  )',
+    '  if not "%VS_LOG%"=="" >> "%VS_LOG%" echo [%DATE% %TIME%] Verified staged SHA-256.',
+    ')',
+    '',
+    'if "%VS_MODE%"=="patch" goto do_patch',
+    'if "%VS_MODE%"=="portable" goto do_portable',
+    'if "%VS_MODE%"=="full" goto do_full',
+    'set "VS_ERR_MSG=Unknown update mode requested."',
+    'goto fail',
+    '',
+    ':do_patch',
+    'echo [2/5] Backing up current version...',
+    'if not exist "%VS_RESOURCES%\\" (',
+    '  set "VS_ERR_MSG=Resources folder not found next to VocaStudio.exe."',
+    '  goto fail',
+    ')',
+    'if exist "%VS_ASAR%" (',
+    '  copy /Y "%VS_ASAR%" "%VS_ASAR_BAK%" >NUL 2>&1',
+    '  if not errorlevel 1 set "VS_DID_BACKUP=1"',
+    ')',
+    'if not "%VS_LOG%"=="" >> "%VS_LOG%" echo [%DATE% %TIME%] Backup complete (flag=%VS_DID_BACKUP%).',
+    '',
+    'echo [3/5] Installing verified update patch...',
+    'set /a VS_TRY=0',
+    ':patch_retry',
+    'set /a VS_TRY+=1',
+    'copy /Y "%VS_PAYLOAD%" "%VS_ASAR_STG%" >NUL 2>&1',
+    'if errorlevel 1 (',
+    '  if %VS_TRY% GEQ 20 (',
+    '    set "VS_ERR_MSG=Could not stage app.asar in resources folder (locked or read-only)."',
+    '    goto rollback',
+    '  )',
+    '  if not "%VS_LOG%"=="" >> "%VS_LOG%" echo [%DATE% %TIME%] Stage retry %VS_TRY%/20...',
+    '  ping -n 2 127.0.0.1 >NUL',
+    '  goto patch_retry',
+    ')',
+    '',
+    'set /a VS_SWAP_TRY=0',
+    ':patch_swap_retry',
+    'set /a VS_SWAP_TRY+=1',
+    'move /Y "%VS_ASAR_STG%" "%VS_ASAR%" >NUL 2>&1',
+    'if errorlevel 1 (',
+    '  copy /Y "%VS_ASAR_STG%" "%VS_ASAR%" >NUL 2>&1',
+    '  if errorlevel 1 (',
+    '    if %VS_SWAP_TRY% GEQ 20 (',
+    '      set "VS_ERR_MSG=Could not replace resources\\app.asar (file locked or access denied)."',
+    '      goto rollback',
+    '    )',
+    '    if not "%VS_LOG%"=="" >> "%VS_LOG%" echo [%DATE% %TIME%] Swap retry %VS_SWAP_TRY%/20...',
+    '    ping -n 2 127.0.0.1 >NUL',
+    '    goto patch_swap_retry',
+    '  )',
+    '  del /F /Q "%VS_ASAR_STG%" >NUL 2>&1',
+    ')',
+    '',
+    'echo [4/5] Verifying installed update...',
+    'if not exist "%VS_ASAR%" (',
+    '  set "VS_ERR_MSG=Installed app.asar was missing after swap."',
+    '  goto rollback',
+    ')',
+    'call :compute_sha256 "%VS_ASAR%" VS_INSTALLED_SHA',
+    'if not defined VS_INSTALLED_SHA goto verify_patch_size',
+    'if /I not "%VS_INSTALLED_SHA%"=="%VS_EXPECTED_SHA%" (',
+    '  if not "%VS_LOG%"=="" >> "%VS_LOG%" echo [%DATE% %TIME%] ERROR: Installed SHA-256 mismatch expected=%VS_EXPECTED_SHA% actual=%VS_INSTALLED_SHA%',
+    '  set "VS_ERR_MSG=Installed app.asar checksum mismatch after swap."',
+    '  goto rollback',
+    ')',
+    'goto patch_verified',
+    '',
+    ':verify_patch_size',
+    'for %%F in ("%VS_ASAR%") do set "VS_INSTALLED_SIZE=%%~zF"',
+    'if not "%VS_EXPECTED_SIZE%"=="0" if not "%VS_INSTALLED_SIZE%"=="%VS_EXPECTED_SIZE%" (',
+    '  set "VS_ERR_MSG=Installed app.asar size mismatch after swap."',
+    '  goto rollback',
+    ')',
+    '',
+    ':patch_verified',
+    'del /F /Q "%VS_PAYLOAD%" >NUL 2>&1',
+    'if not "%VS_LOG%"=="" >> "%VS_LOG%" echo [%DATE% %TIME%] Patch applied and verified successfully.',
+    'goto success',
+    '',
+    ':do_portable',
+    'echo [2/5] Backing up current portable executable...',
+    'if "%VS_PORTABLE_EXE%"=="" (',
+    '  set "VS_ERR_MSG=Portable executable path was missing."',
+    '  goto fail',
+    ')',
+    'if exist "%VS_PORTABLE_EXE%" (',
+    '  copy /Y "%VS_PORTABLE_EXE%" "%VS_PORTABLE_BAK%" >NUL 2>&1',
+    '  if not errorlevel 1 set "VS_DID_BACKUP=1"',
+    ')',
+    'echo [3/5] Installing portable update...',
+    'set /a VS_TRY=0',
+    ':portable_retry',
+    'set /a VS_TRY+=1',
+    'copy /Y "%VS_PAYLOAD%" "%VS_PORTABLE_STG%" >NUL 2>&1',
+    'if errorlevel 1 (',
+    '  if %VS_TRY% GEQ 20 (',
+    '    set "VS_ERR_MSG=Could not stage portable executable (locked or read-only)."',
+    '    goto rollback',
+    '  )',
+    '  ping -n 2 127.0.0.1 >NUL',
+    '  goto portable_retry',
+    ')',
+    'move /Y "%VS_PORTABLE_STG%" "%VS_PORTABLE_EXE%" >NUL 2>&1',
+    'if errorlevel 1 (',
+    '  copy /Y "%VS_PORTABLE_STG%" "%VS_PORTABLE_EXE%" >NUL 2>&1',
+    '  if errorlevel 1 (',
+    '    set "VS_ERR_MSG=Could not replace portable executable."',
+    '    goto rollback',
+    '  )',
+    '  del /F /Q "%VS_PORTABLE_STG%" >NUL 2>&1',
+    ')',
+    'echo [4/5] Verifying installed portable executable...',
+    'call :compute_sha256 "%VS_PORTABLE_EXE%" VS_INSTALLED_SHA',
+    'if defined VS_INSTALLED_SHA (',
+    '  if /I not "%VS_INSTALLED_SHA%"=="%VS_EXPECTED_SHA%" (',
+    '    set "VS_ERR_MSG=Installed portable executable checksum mismatch."',
+    '    goto rollback',
+    '  )',
+    ')',
+    'del /F /Q "%VS_PAYLOAD%" >NUL 2>&1',
+    'if not "%VS_LOG%"=="" >> "%VS_LOG%" echo [%DATE% %TIME%] Portable executable updated and verified.',
+    'goto success',
+    '',
+    ':do_full',
+    'echo [2/5] Backing up current app bundle...',
+    'if exist "%VS_ASAR%" (',
+    '  copy /Y "%VS_ASAR%" "%VS_ASAR_BAK%" >NUL 2>&1',
+    '  if not errorlevel 1 set "VS_DID_BACKUP=1"',
+    ')',
+    'echo [3/5] Extracting full update archive...',
+    'if exist "%VS_EXTRACT_DIR%" rmdir /S /Q "%VS_EXTRACT_DIR%" >NUL 2>&1',
+    'mkdir "%VS_EXTRACT_DIR%" >NUL 2>&1',
+    'set "VS_EXTRACTED=0"',
+    'where tar.exe >NUL 2>&1',
+    'if not errorlevel 1 (',
+    '  tar.exe -xf "%VS_PAYLOAD%" -C "%VS_EXTRACT_DIR%" >NUL 2>&1',
+    '  if not errorlevel 1 set "VS_EXTRACTED=1"',
+    ')',
+    'set "VS_ZIP_IN=%VS_PAYLOAD%"',
+    'set "VS_ZIP_OUT=%VS_EXTRACT_DIR%"',
+    'if "%VS_EXTRACTED%"=="0" (',
+    '  powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "Expand-Archive -LiteralPath $env:VS_ZIP_IN -DestinationPath $env:VS_ZIP_OUT -Force" >NUL 2>&1',
+    '  if not errorlevel 1 set "VS_EXTRACTED=1"',
+    ')',
+    'if "%VS_EXTRACTED%"=="0" (',
+    '  set "VS_ERR_MSG=Could not extract VocaStudio update zip archive."',
+    '  goto rollback',
+    ')',
+    'set "VS_SRC_ROOT=%VS_EXTRACT_DIR%"',
+    'if not exist "%VS_SRC_ROOT%\\VocaStudio.exe" (',
+    '  for /D %%D in ("%VS_EXTRACT_DIR%\\*") do (',
+    '    if exist "%%~fD\\VocaStudio.exe" set "VS_SRC_ROOT=%%~fD"',
+    '  )',
+    ')',
+    'if not exist "%VS_SRC_ROOT%\\VocaStudio.exe" (',
+    '  set "VS_ERR_MSG=VocaStudio.exe was not found inside the extracted update archive."',
+    '  goto rollback',
+    ')',
+    'echo [4/5] Copying updated files into VocaStudio folder...',
+    'robocopy "%VS_SRC_ROOT%" "%VS_INSTALL_DIR%" /E /IS /IT /NFL /NDL /NJH /NJS /R:8 /W:1 >NUL 2>&1',
+    'if errorlevel 8 (',
+    '  set "VS_ERR_MSG=One or more files could not be copied while applying full update."',
+    '  goto rollback',
+    ')',
+    'rmdir /S /Q "%VS_EXTRACT_DIR%" >NUL 2>&1',
+    'del /F /Q "%VS_PAYLOAD%" >NUL 2>&1',
+    'if not "%VS_LOG%"=="" >> "%VS_LOG%" echo [%DATE% %TIME%] Full update package applied successfully.',
+    'goto success',
+    '',
+    ':success',
+    'call :write_result true "Updated to v%VS_TARGET_VER%."',
+    'echo.',
+    'echo [5/5] Update complete! Relaunching VocaStudio v%VS_TARGET_VER%...',
+    'ping -n 2 127.0.0.1 >NUL',
+    'call :relaunch_app',
+    'ping -n 2 127.0.0.1 >NUL',
+    'exit /b 0',
+    '',
+    ':rollback',
+    'echo.',
+    'echo [WARN] Restoring previous version after error...',
+    'del /F /Q "%VS_ASAR_STG%" >NUL 2>&1',
+    'del /F /Q "%VS_PORTABLE_STG%" >NUL 2>&1',
+    'if "%VS_MODE%"=="portable" (',
+    '  if "%VS_DID_BACKUP%"=="1" if exist "%VS_PORTABLE_BAK%" copy /Y "%VS_PORTABLE_BAK%" "%VS_PORTABLE_EXE%" >NUL 2>&1',
+    ') else (',
+    '  if "%VS_DID_BACKUP%"=="1" if exist "%VS_ASAR_BAK%" copy /Y "%VS_ASAR_BAK%" "%VS_ASAR%" >NUL 2>&1',
+    ')',
+    'goto fail',
+    '',
+    ':fail',
+    'if "%VS_ERR_MSG%"=="" set "VS_ERR_MSG=Update did not complete."',
+    'if not "%VS_LOG%"=="" >> "%VS_LOG%" echo [%DATE% %TIME%] ERROR: %VS_ERR_MSG%',
+    'call :write_result false "%VS_ERR_MSG%"',
+    'echo.',
+    'echo [ERROR] %VS_ERR_MSG%',
+    'if not "%VS_LOG%"=="" echo Log file: %VS_LOG%',
+    'echo.',
+    'echo Relaunching your previous VocaStudio version...',
+    'call :relaunch_app',
+    'echo.',
+    'echo Press any key to close this updater window.',
+    'pause >NUL',
+    'exit /b 1',
+    '',
+    ':compute_sha256',
+    'set "%~2="',
+    'set "VS_HASH_TMP="',
+    'for /f "usebackq tokens=* delims=" %%H in (`certutil -hashfile "%~1" SHA256 2^>NUL`) do (',
+    '  call :maybe_capture_hash "%%H"',
+    ')',
+    'if defined VS_HASH_TMP set "VS_HASH_TMP=%VS_HASH_TMP: =%"',
+    'if defined VS_HASH_TMP set "%~2=%VS_HASH_TMP%"',
+    'exit /b 0',
+    '',
+    ':maybe_capture_hash',
+    'if defined VS_HASH_TMP exit /b 0',
+    'echo %~1| findstr /R /I "^[0-9a-f][0-9a-f ]*$" >NUL',
+    'if not errorlevel 1 set "VS_HASH_TMP=%~1"',
+    'exit /b 0',
+    '',
+    ':write_result',
+    'if "%VS_RESULT%"=="" exit /b 0',
+    '> "%VS_RESULT%" (',
+    '  echo {',
+    '  echo   "ok": %~1,',
+    '  echo   "mode": "%VS_MODE%",',
+    '  echo   "targetVersion": "%VS_TARGET_VER%",',
+    '  echo   "previousVersion": "%VS_PREV_VER%",',
+    '  echo   "message": "%~2",',
+    '  echo   "timestamp": "%DATE% %TIME%"',
+    '  echo }',
+    ')',
+    'exit /b 0',
+    '',
+    ':relaunch_app',
+    'if not exist "%VS_LAUNCH_EXE%" (',
+    '  if not "%VS_LOG%"=="" >> "%VS_LOG%" echo [%DATE% %TIME%] WARNING: Relaunch executable not found: %VS_LAUNCH_EXE%',
+    '  echo [WARN] Could not find VocaStudio executable to relaunch:',
+    '  echo   %VS_LAUNCH_EXE%',
+    '  exit /b 1',
+    ')',
+    'if not "%VS_LOG%"=="" >> "%VS_LOG%" echo [%DATE% %TIME%] Relaunching: %VS_LAUNCH_EXE%',
+    'set "VOCASTUDIO_UPDATE_CONFIG="',
+    'set "VS_ZIP_IN="',
+    'set "VS_ZIP_OUT="',
+    'start "" /D "%VS_LAUNCH_DIR%" "%VS_LAUNCH_EXE%"',
+    'if errorlevel 1 (',
+    '  if not "%VS_LOG%"=="" >> "%VS_LOG%" echo [%DATE% %TIME%] start failed; trying explorer.exe fallback.',
+    '  start "" explorer.exe "%VS_LAUNCH_EXE%"',
+    ')',
+    'exit /b 0',
+    '',
   ].join('\r\n');
 }
 
@@ -537,6 +686,68 @@ export class DesktopUpdaterService {
     await fs.writeFile(filePath, JSON.stringify(payload, null, 2), 'utf-8');
   }
 
+  private readRecentLogLines(): string[] {
+    try {
+      const logPath = getApplyLogPath();
+      if (!fsSync.existsSync(logPath)) return [];
+      const stat = fsSync.statSync(logPath);
+      if (!stat.isFile() || stat.size <= 0) return [];
+      const maxRead = Math.min(stat.size, 4096);
+      const fd = fsSync.openSync(logPath, 'r');
+      try {
+        const buf = Buffer.allocUnsafe(maxRead);
+        fsSync.readSync(fd, buf, 0, maxRead, Math.max(0, stat.size - maxRead));
+        const text = buf.toString('utf-8');
+        return text
+          .split(/\r?\n/)
+          .map((line) => line.trim())
+          .filter(Boolean)
+          .slice(-12);
+      } finally {
+        fsSync.closeSync(fd);
+      }
+    } catch {
+      return [];
+    }
+  }
+
+  public async openUpdateLog(): Promise<{ ok: boolean; error?: string }> {
+    try {
+      const updatesDir = path.resolve(getUpdatesDir());
+      const logPath = path.resolve(getApplyLogPath());
+      if (!logPath.startsWith(updatesDir + path.sep)) {
+        return { ok: false, error: 'Invalid update log path.' };
+      }
+      await fs.mkdir(updatesDir, { recursive: true });
+      if (!fsSync.existsSync(logPath)) {
+        await fs.writeFile(logPath, 'No update attempts have been logged yet.\r\n', 'utf-8');
+      }
+      const errMsg = await shell.openPath(logPath);
+      if (errMsg) return { ok: false, error: errMsg };
+      return { ok: true };
+    } catch (err) {
+      return {
+        ok: false,
+        error: err instanceof Error ? err.message : 'Unable to open update log.',
+      };
+    }
+  }
+
+  public async openUpdatesFolder(): Promise<{ ok: boolean; error?: string }> {
+    try {
+      const updatesDir = path.resolve(getUpdatesDir());
+      await fs.mkdir(updatesDir, { recursive: true });
+      const errMsg = await shell.openPath(updatesDir);
+      if (errMsg) return { ok: false, error: errMsg };
+      return { ok: true };
+    } catch (err) {
+      return {
+        ok: false,
+        error: err instanceof Error ? err.message : 'Unable to open updates folder.',
+      };
+    }
+  }
+
   public getState(): DesktopUpdateStateSnapshot {
     const portableExePath = getPortableExePath();
     const targetDir = portableExePath
@@ -556,8 +767,11 @@ export class DesktopUpdaterService {
       error: this.error,
       isPortableWritable: process.platform === 'win32' ? isDirWritable(targetDir) : false,
       isPortableExecutable: Boolean(portableExePath),
+      isRunningFromTempZip:
+        process.platform === 'win32' ? isRunningFromTempZipPath(process.execPath) : false,
       portableExePath,
       lastUpdateLogPath: process.platform === 'win32' ? getApplyLogPath() : null,
+      recentLogLines: process.platform === 'win32' ? this.readRecentLogLines() : [],
       settings: { ...this.settings },
       justUpdatedFromVersion: this.justUpdatedFromVersion,
       lastNotice: this.lastNotice,
@@ -1152,6 +1366,116 @@ export class DesktopUpdaterService {
     }
   }
 
+  private async waitForStartedFlag(flagPath: string, timeoutMs: number): Promise<boolean> {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      if (fsSync.existsSync(flagPath)) {
+        return true;
+      }
+      await new Promise((r) => setTimeout(r, HANDSHAKE_POLL_INTERVAL_MS));
+    }
+    return fsSync.existsSync(flagPath);
+  }
+
+  private async launchVisibleCmdUpdater(
+    scriptPath: string,
+    updatesDir: string,
+    logPath: string
+  ): Promise<{ ok: boolean; error?: string }> {
+    const cmdExe = getWindowsSystemExe('cmd.exe');
+    const safeScript = scriptPath.replace(/"/g, '');
+
+    return await new Promise<{ ok: boolean; error?: string }>((resolve) => {
+      let settled = false;
+      const done = (res: { ok: boolean; error?: string }) => {
+        if (settled) return;
+        settled = true;
+        resolve(res);
+      };
+
+      try {
+        // Use cmd.exe /d /s /c "start "VocaStudio Updater" "<cmdExe>" /d /c ""<script>"""
+        // so Windows opens an independent visible console window that survives app.exit(0),
+        // handles spaces/parentheses in user paths, and auto-closes only on success.
+        const startLine = `"start "VocaStudio Updater" "${cmdExe}" /d /c ""${safeScript}"""`;
+        const child = spawn(cmdExe, ['/d', '/s', '/c', startLine], {
+          detached: true,
+          shell: false,
+          windowsHide: false,
+          windowsVerbatimArguments: true,
+          cwd: updatesDir,
+          stdio: 'ignore',
+        });
+
+        child.once('error', (err) => {
+          void fs
+            .appendFile(logPath, `[${new Date().toISOString()}] Primary cmd launch error: ${err.message}\r\n`, 'utf-8')
+            .catch(() => {});
+          done({ ok: false, error: err.message });
+        });
+
+        child.once('spawn', () => {
+          child.unref();
+          done({ ok: true });
+        });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Unable to start cmd.exe updater.';
+        void fs
+          .appendFile(logPath, `[${new Date().toISOString()}] Primary cmd launch exception: ${msg}\r\n`, 'utf-8')
+          .catch(() => {});
+        done({ ok: false, error: msg });
+      }
+    });
+  }
+
+  private async launchExplorerFallback(
+    scriptPath: string,
+    updatesDir: string,
+    logPath: string
+  ): Promise<{ ok: boolean; error?: string }> {
+    const systemRoot = process.env.SystemRoot || 'C:\\Windows';
+    const explorerCandidate = path.join(systemRoot, 'explorer.exe');
+    const explorerExe = fsSync.existsSync(explorerCandidate) ? explorerCandidate : 'explorer.exe';
+
+    return await new Promise<{ ok: boolean; error?: string }>((resolve) => {
+      let settled = false;
+      const done = (res: { ok: boolean; error?: string }) => {
+        if (settled) return;
+        settled = true;
+        resolve(res);
+      };
+
+      try {
+        // Explorer launches apply-update.cmd in the user's desktop session outside Electron's Job Object.
+        const child = spawn(explorerExe, [scriptPath], {
+          detached: true,
+          shell: false,
+          windowsHide: false,
+          cwd: updatesDir,
+          stdio: 'ignore',
+        });
+
+        child.once('error', (err) => {
+          void fs
+            .appendFile(logPath, `[${new Date().toISOString()}] Explorer fallback error: ${err.message}\r\n`, 'utf-8')
+            .catch(() => {});
+          done({ ok: false, error: err.message });
+        });
+
+        child.once('spawn', () => {
+          child.unref();
+          done({ ok: true });
+        });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Unable to start explorer.exe fallback.';
+        void fs
+          .appendFile(logPath, `[${new Date().toISOString()}] Explorer fallback exception: ${msg}\r\n`, 'utf-8')
+          .catch(() => {});
+        done({ ok: false, error: msg });
+      }
+    });
+  }
+
   public async installAndRestart(): Promise<{ ok: boolean; error?: string }> {
     if (process.platform !== 'win32') {
       return {
@@ -1169,6 +1493,15 @@ export class DesktopUpdaterService {
       return { ok: false, error: 'No verified update payload is staged yet.' };
     }
 
+    const exePath = process.execPath;
+    if (isRunningFromTempZipPath(exePath)) {
+      return {
+        ok: false,
+        error:
+          'VocaStudio appears to be running directly inside a temporary ZIP preview folder. Extract VocaStudio-Windows-x64.zip to a permanent folder (such as Desktop or Documents), launch VocaStudio.exe from there, and retry.',
+      };
+    }
+
     const portableExePath = getPortableExePath();
     if (portableExePath && this.stagedMode !== 'portable') {
       return {
@@ -1178,7 +1511,6 @@ export class DesktopUpdaterService {
       };
     }
 
-    const exePath = process.execPath;
     const installDir = path.dirname(exePath);
     const writeCheckDir =
       this.stagedMode === 'portable' && portableExePath
@@ -1193,15 +1525,27 @@ export class DesktopUpdaterService {
       };
     }
 
+    let expectedSizeBytes = 0;
+    try {
+      const payloadStat = await fs.stat(this.stagedPayloadPath);
+      if (!payloadStat.isFile() || payloadStat.size <= 0) {
+        return { ok: false, error: 'Staged update file is missing or empty. Please re-download.' };
+      }
+      expectedSizeBytes = payloadStat.size;
+    } catch {
+      return { ok: false, error: 'Staged update file could not be accessed. Please re-download.' };
+    }
+
     const updatesDir = getUpdatesDir();
-    const scriptPath = path.join(updatesDir, 'apply-update.ps1');
-    const configPath = path.join(updatesDir, 'apply-update-config.json');
+    const scriptPath = path.join(updatesDir, 'apply-update.cmd');
+    const configPath = path.join(updatesDir, 'apply-update-config.txt');
     const logPath = getApplyLogPath();
-    const helperLogPath = path.join(updatesDir, 'apply-update-helper.log');
     const resultPath = getApplyResultPath();
+    const startedFlagPath = getApplyStartedFlagPath();
 
     await fs.mkdir(updatesDir, { recursive: true });
     await fs.rm(resultPath, { force: true }).catch(() => {});
+    await fs.rm(startedFlagPath, { force: true }).catch(() => {});
 
     const targetVersion = this.availableManifest?.version || '';
     const applyConfig: UpdateApplyConfig = {
@@ -1212,101 +1556,87 @@ export class DesktopUpdaterService {
       mode: this.stagedMode,
       payloadPath: this.stagedPayloadPath,
       expectedSha256: this.stagedSha256,
+      expectedSizeBytes,
       targetVersion,
       previousVersion: app.getVersion(),
       logPath,
       resultPath,
+      startedFlagPath,
+      updatesDir,
     };
 
-    await fs.writeFile(scriptPath, buildPowerShellSwapScript(), 'utf-8');
-    await fs.writeFile(configPath, JSON.stringify(applyConfig, null, 2), 'utf-8');
+    await fs.writeFile(scriptPath, buildWindowsCmdUpdaterScript(), 'ascii');
+    await fs.writeFile(configPath, serializeUpdateApplyConfig(applyConfig), 'utf-8');
+    await fs
+      .appendFile(
+        logPath,
+        `[${new Date().toISOString()}] Preparing visible Windows updater (mode=${applyConfig.mode}, ${applyConfig.previousVersion} -> ${applyConfig.targetVersion})\r\n`,
+        'utf-8'
+      )
+      .catch(() => {});
     await this.persistSettings(app.getVersion(), targetVersion || null);
 
-    const psExe = getWindowsPowerShellPath();
-    let logFd: number | null = null;
-    try {
-      logFd = fsSync.openSync(helperLogPath, 'w');
-    } catch {
-      logFd = null;
+    // Attempt 1: Visible independent console via cmd.exe start
+    const primary = await this.launchVisibleCmdUpdater(
+      scriptPath,
+      updatesDir,
+      logPath
+    );
+    let confirmedStarted = false;
+    if (primary.ok) {
+      confirmedStarted = await this.waitForStartedFlag(
+        startedFlagPath,
+        HANDSHAKE_PRIMARY_TIMEOUT_MS
+      );
     }
 
-    const spawnResult = await new Promise<{ ok: boolean; error?: string }>((resolve) => {
-      let settled = false;
-      const done = (res: { ok: boolean; error?: string }) => {
-        if (settled) return;
-        settled = true;
-        resolve(res);
-      };
-
-      try {
-        const child = spawn(
-          psExe,
-          [
-            '-NoProfile',
-            '-NonInteractive',
-            '-ExecutionPolicy',
-            'Bypass',
-            '-WindowStyle',
-            'Hidden',
-            '-File',
-            scriptPath,
-          ],
-          {
-            detached: true,
-            shell: false,
-            windowsHide: true,
-            cwd: updatesDir,
-            env: {
-              ...process.env,
-              VOCASTUDIO_UPDATE_CONFIG: configPath,
-            },
-            stdio: logFd !== null ? ['ignore', logFd, logFd] : 'ignore',
-          }
+    // Attempt 2: Launch apply-update.cmd via Explorer outside Electron's process tree
+    if (!confirmedStarted) {
+      await fs
+        .appendFile(
+          logPath,
+          `[${new Date().toISOString()}] Startup handshake not seen from cmd start; trying explorer.exe fallback.\r\n`,
+          'utf-8'
+        )
+        .catch(() => {});
+      const fallback = await this.launchExplorerFallback(scriptPath, updatesDir, logPath);
+      if (fallback.ok) {
+        confirmedStarted = await this.waitForStartedFlag(
+          startedFlagPath,
+          HANDSHAKE_FALLBACK_TIMEOUT_MS
         );
-
-        child.once('error', (err) => {
-          if (logFd !== null) {
-            try { fsSync.closeSync(logFd); } catch {}
-          }
-          done({
-            ok: false,
-            error: `Could not launch Windows PowerShell updater: ${err.message}`,
-          });
-        });
-
-        child.once('spawn', () => {
-          child.unref();
-          if (logFd !== null) {
-            try { fsSync.closeSync(logFd); } catch {}
-          }
-          done({ ok: true });
-        });
-      } catch (err) {
-        if (logFd !== null) {
-          try { fsSync.closeSync(logFd); } catch {}
-        }
-        done({
-          ok: false,
-          error:
-            err instanceof Error
-              ? `Could not launch Windows PowerShell updater: ${err.message}`
-              : 'Could not launch Windows PowerShell updater.',
-        });
       }
-    });
-
-    if (!spawnResult.ok) {
-      await this.persistSettings(null, null).catch(() => {});
-      this.status = 'error';
-      this.error = spawnResult.error || 'Unable to launch updater helper.';
-      this.emitState();
-      return spawnResult;
     }
 
-    // Give Windows a brief moment to initialize PowerShell before releasing Electron locks
+    // Never close VocaStudio if the updater helper did not prove it actually started!
+    if (!confirmedStarted) {
+      await fs
+        .appendFile(
+          logPath,
+          `[${new Date().toISOString()}] ERROR: Updater handshake timed out. Keeping VocaStudio open.\r\n`,
+          'utf-8'
+        )
+        .catch(() => {});
+      await this.persistSettings(null, null).catch(() => {});
+      const errorMsg =
+        'Could not confirm that the Windows updater window started, so VocaStudio stayed open. Open the Updates Folder to run apply-update.cmd manually or check apply-update.log.';
+      this.status = 'error';
+      this.error = errorMsg;
+      this.emitState();
+      return { ok: false, error: errorMsg };
+    }
+
+    await fs
+      .appendFile(
+        logPath,
+        `[${new Date().toISOString()}] Handshake confirmed; closing VocaStudio so updater can apply.\r\n`,
+        'utf-8'
+      )
+      .catch(() => {});
+
     setTimeout(() => {
       app.exit(0);
-    }, 450);
+    }, 300);
 
     return { ok: true };
   }

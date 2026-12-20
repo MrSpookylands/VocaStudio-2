@@ -2,6 +2,21 @@ import type { PatchNoteEntry } from '../types/studio';
 
 export const PATCH_NOTES: PatchNoteEntry[] = [
   {
+    version: '1.7.6',
+    date: 'Dec 19, 2026',
+    title: 'Visible Windows Updater Helper, Startup Handshake & Update Log Diagnostics',
+    summary:
+      'Fixed Restart & Apply closing VocaStudio without updating or reopening by switching from hidden PowerShell to a visible, PowerShell-free Windows updater window with a startup handshake, rollback, and in-app log controls.',
+    changes: [
+      'Replaced the hidden PowerShell (.ps1) updater with a visible, PowerShell-free Windows batch helper (apply-update.cmd) that shows live 5-step progress, works even if PowerShell policies block .ps1 scripts, and avoids slow cold-start timeouts.',
+      'Added a startup handshake check (apply-update-started.flag) with an Explorer fallback launcher: VocaStudio now verifies the updater window actually started before closing, so it stays open with an error message instead of silently exiting.',
+      'Added exact PID waiting, Chromium/single-instance lock settle time, retry loops for antivirus locks, SHA-256 verification via Windows certutil (with byte-size fallback), automatic backup rollback, and unconditional VocaStudio.exe relaunch even after an error.',
+      'Added built-in tar.exe extraction for full zip updates (with PowerShell Expand-Archive fallback) and cleared updater environment variables before relaunching.',
+      'Added temporary ZIP preview folder detection to warn users who launch VocaStudio.exe straight from inside an unextracted archive.',
+      'Added View Log, Open Log File, and Open Updates Folder controls directly inside the Desktop App & Updates panel.',
+    ],
+  },
+  {
     version: '1.7.5',
     date: 'Dec 19, 2026',
     title: 'Exact BPM & Key Detection, Genius.com Lyrics, Vocal Melody Overhaul & Kevin (Synth V)',

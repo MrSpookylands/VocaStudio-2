@@ -3,7 +3,7 @@ import { contextBridge, ipcRenderer, type IpcRendererEvent } from 'electron';
 contextBridge.exposeInMainWorld('vocastudioDesktop', {
   isDesktop: true,
   platform: process.platform,
-  appVersion: process.env.npm_package_version || '1.7.5',
+  appVersion: process.env.npm_package_version || '1.7.6',
   resolveSongLink: (params: {
     url?: string;
     query?: string;
@@ -26,6 +26,8 @@ contextBridge.exposeInMainWorld('vocastudioDesktop', {
   downloadUpdate: () => ipcRenderer.invoke('vocastudio:updater-download'),
   cancelUpdateDownload: () => ipcRenderer.invoke('vocastudio:updater-cancel'),
   installUpdateAndRestart: () => ipcRenderer.invoke('vocastudio:updater-install'),
+  openUpdateLog: () => ipcRenderer.invoke('vocastudio:updater-open-log'),
+  openUpdatesFolder: () => ipcRenderer.invoke('vocastudio:updater-open-folder'),
   saveUpdaterSettings: (patch: unknown) =>
     ipcRenderer.invoke('vocastudio:updater-save-settings', patch),
   skipUpdateVersion: (version: string | null) =>

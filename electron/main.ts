@@ -558,6 +558,16 @@ function registerIpcHandlers(): void {
     return await desktopUpdater.installAndRestart();
   });
 
+  ipcMain.handle('vocastudio:updater-open-log', async (event) => {
+    validateIpcSender(event);
+    return await desktopUpdater.openUpdateLog();
+  });
+
+  ipcMain.handle('vocastudio:updater-open-folder', async (event) => {
+    validateIpcSender(event);
+    return await desktopUpdater.openUpdatesFolder();
+  });
+
   ipcMain.handle(
     'vocastudio:updater-save-settings',
     async (
