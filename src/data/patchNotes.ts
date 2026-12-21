@@ -2,6 +2,21 @@ import type { PatchNoteEntry } from '../types/studio';
 
 export const PATCH_NOTES: PatchNoteEntry[] = [
   {
+    version: '1.7.8',
+    date: 'Dec 20, 2026',
+    title: 'Exact Vocal Pitch Copy, Stereo Vocal Isolation & LRC Preview Alignment',
+    summary:
+      'Rebuilt the song-preview vocal pitch import pipeline so blocks follow the real sung melody and stretched note lengths instead of flattening into a straight line or locking onto bass drones, and added deterministic LRC timestamp matching for 30-second song previews.',
+    changes: [
+      'Upgraded stereo vocal isolation with a steep 2nd-order Butterworth biquad crossover at 240 Hz, a stereo-only 185 Hz highpass vocal filter, and pre-attenuation formant gating (380–2800 Hz centered vocal energy vs. full-band 70–240 Hz bass) while keeping mono/acapella stems untouched.',
+      'Fixed melody flattening in Copy Vocal Pitch by removing the 5-semitone median clamp during octave smoothing, tightening YIN sub-harmonic checks, adding 2-frame pitch hysteresis, and scoring candidate passes by melodic clarity, pitch diversity, and coverage instead of raw blip count.',
+      'Preserved exact note lengths and vocal timing (skipping only the intro): removed the 4.5-beat tracker merge cap, the 6.0-beat placer cap, internal pause compaction, and voicebank max-note truncation when copying vocal pitch, and preserved real vibrato and melisma pitch curves.',
+      'Added deterministic LRC-to-preview window matching (previewAligner) so 30-second chorus/hook previews match their exact mid-song LRC lines instead of mapping full-song line 1 onto the clip, aligning syllables strictly onto each line’s sung notes without flat tiling.',
+      'Fixed Copy Vocal Pitch accidentally overlaying imported songs onto unrelated starter lyrics in the left rail when song LRC timestamps are available, locked YIN tracking BPM to the resolved song BPM, and added matched-window / max-hold readouts plus a flat-drone warning banner.',
+      'Bumped app, updater, and VST3 plugin versions to 1.7.8.',
+    ],
+  },
+  {
     version: '1.7.7',
     date: 'Dec 20, 2026',
     title: 'Pure-DSP Cleanup, VST3 GitHub Actions Build Fix & Stability Sweep',

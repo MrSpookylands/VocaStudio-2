@@ -23,6 +23,7 @@ import {
   decodeAndTrackAudioBufferSource,
   type PitchTrackingResult,
 } from '../utils/yinPitchTracker';
+import { findBestLrcWindowForPreview } from '../utils/previewAligner';
 import {
   fetchResolvedSongAudioBuffer,
   isDesktopApp,
@@ -49,6 +50,7 @@ export interface ApplySongPitchPayload {
   detectedBpm?: number;
   detectedTimeSignature?: TimeSignature;
   musicalKey?: string;
+  previewDurationSec?: number;
 }
 
 interface SongImportPanelProps {
@@ -100,9 +102,11 @@ export function SongImportPanel({
   const [autoDetectBpm, setAutoDetectBpm] = useState(true);
   const [snapToKey, setSnapToKey] = useState(false);
   const [foldToVoicebank, setFoldToVoicebank] = useState(false);
+  const [alignWithLrc, setAlignWithLrc] = useState(true);
   const [lastPitchResult, setLastPitchResult] = useState<PitchTrackingResult | null>(
     null
   );
+  const [lastWindowSummary, setLastWindowSummary] = useState<string | null>(null);
 
   const resolvedCleanSynced =
     resolved?.lrcLines && resolved.lrcLines.length > 0
@@ -147,6 +151,7 @@ export function SongImportPanel({
     setErrorMsg(null);
     setResolving(true);
     setLastPitchResult(null);
+    setLastWindowSummary(null);
     setLocalLrcOverride(null);
     setLocalAudioFile(null);
 
@@ -167,6 +172,7 @@ export function SongImportPanel({
   const handleLocalFileChange = async (file: File) => {
     setErrorMsg(null);
     setLastPitchResult(null);
+    setLastWindowSummary(null);
     const lower = file.name.toLowerCase();
     if (lower.endsWith('.lrc') || lower.endsWith('.txt')) {
       try {
@@ -211,9 +217,14 @@ export function SongImportPanel({
       }
 
       setTrackProgress(18);
+      const lockedTargetBpm = autoDetectBpm
+        ? localAudioFile
+          ? undefined
+          : resolved?.bpm
+        : bpm;
       const result = await decodeAndTrackAudioBufferSource(arrayBuf, {
-        targetBpm: autoDetectBpm ? undefined : bpm,
-        autoDetectBpm,
+        targetBpm: lockedTargetBpm,
+        autoDetectBpm: autoDetectBpm && !lockedTargetBpm,
         snapScaleKey: snapToKey ? musicalKey : null,
         lowSpecFast: ecoMode,
         onProgress: (pct) => {
@@ -248,9 +259,42 @@ export function SongImportPanel({
     });
   };
 
+  const buildWindowSummary = (
+    pitchResult: PitchTrackingResult,
+    usedLrc: LrcTimedLine[] | undefined,
+    activeBpm: number
+  ): string | null => {
+    const longestHold =
+      typeof pitchResult.longestNoteBeats === 'number'
+        ? pitchResult.longestNoteBeats
+        : pitchResult.notes.reduce((mx, n) => Math.max(mx, n.durationBeats), 0);
+    const holdLabel = `Max hold ${longestHold.toFixed(1)} beats`;
+    if (usedLrc && usedLrc.length > 0) {
+      const match = findBestLrcWindowForPreview(
+        usedLrc,
+        pitchResult.notes,
+        pitchResult.analyzedSec,
+        activeBpm
+      );
+      if (match.matchedLines.length > 0) {
+        return `Aligned ${formatDuration(match.windowStartSec)}–${formatDuration(match.windowEndSec)} · ${match.matchedLines.length} lines · ${holdLabel}`;
+      }
+    }
+    return `Exact timing (intro skipped) · ${holdLabel}`;
+  };
+
   const handleCopyPitchOnly = async () => {
     if (!hasAudioSource) return;
-    const lyricsToUse = lyrics.trim() ? undefined : hasLyricsSource ? effectiveLyrics : undefined;
+    const useSongLrc = alignWithLrc && effectiveLrcLines.length > 0 && hasLyricsSource;
+    const lyricsToUse = useSongLrc
+      ? effectiveLyrics
+      : lyrics.trim()
+      ? undefined
+      : hasLyricsSource
+      ? effectiveLyrics
+      : undefined;
+    const lrcToUse = useSongLrc ? effectiveLrcLines : undefined;
+
     if (!lyrics.trim() && !lyricsToUse) {
       setErrorMsg(
         'Enter lyrics in the left rail first (or resolve a song with lyrics and use "Match Lyrics & Pitch").'
@@ -264,11 +308,13 @@ export function SongImportPanel({
           ? pitchResult.detectedBpm
           : resolved?.bpm || pitchResult.detectedBpm
         : undefined;
+      const effectiveBpm = chosenBpm || bpm;
       const chosenKey = localAudioFile ? undefined : resolved?.musicalKey;
+      setLastWindowSummary(buildWindowSummary(pitchResult, lrcToUse, effectiveBpm));
       onApplyExtractedPitch({
         title: effectiveTitle,
         lyrics: lyricsToUse,
-        lrcLines: lyricsToUse ? effectiveLrcLines : undefined,
+        lrcLines: lrcToUse,
         pitchResult,
         preserveRange: !foldToVoicebank,
         detectedBpm: chosenBpm,
@@ -278,6 +324,7 @@ export function SongImportPanel({
             : resolved?.timeSignature || pitchResult.detectedTimeSignature
           : undefined,
         musicalKey: chosenKey,
+        previewDurationSec: pitchResult.analyzedSec,
       });
     } catch (err) {
       setErrorMsg(
@@ -295,11 +342,14 @@ export function SongImportPanel({
           ? pitchResult.detectedBpm
           : resolved?.bpm || pitchResult.detectedBpm
         : undefined;
+      const effectiveBpm = chosenBpm || bpm;
+      const lrcToUse = alignWithLrc ? effectiveLrcLines : [];
+      setLastWindowSummary(buildWindowSummary(pitchResult, lrcToUse, effectiveBpm));
       onApplyLyricsAndPitch({
         title: effectiveTitle,
         artist: resolved?.artist,
         lyrics: effectiveLyrics,
-        lrcLines: effectiveLrcLines,
+        lrcLines: lrcToUse,
         pitchResult,
         preserveRange: !foldToVoicebank,
         bpm: localAudioFile ? undefined : resolved?.bpm,
@@ -311,6 +361,7 @@ export function SongImportPanel({
             : resolved?.timeSignature || pitchResult.detectedTimeSignature
           : undefined,
         musicalKey: localAudioFile ? undefined : resolved?.musicalKey,
+        previewDurationSec: pitchResult.analyzedSec,
       });
     } catch (err) {
       setErrorMsg(
@@ -582,6 +633,18 @@ export function SongImportPanel({
             {midiToNoteName(activeVoicebank.maxMidi)})
           </span>
         </label>
+
+        {effectiveLrcLines.length > 0 && (
+          <label className="flex items-center gap-2 text-[11px] text-[#CBD5E1] cursor-pointer select-none">
+            <input
+              type="checkbox"
+              checked={alignWithLrc}
+              onChange={(e) => setAlignWithLrc(e.target.checked)}
+              className="accent-[#38BDF8]"
+            />
+            <span>Align lyrics to song timestamps (LRC)</span>
+          </label>
+        )}
       </div>
 
       {/* Live YIN Tracking Progress */}
@@ -606,15 +669,32 @@ export function SongImportPanel({
 
       {/* Last Extracted Pitch Telemetry */}
       {lastPitchResult && !tracking && (
-        <div className="px-2.5 py-2 rounded-md bg-[#0B0E14] border border-[#22C55E]/40 text-[11px] font-mono tabular-nums text-[#CBD5E1] flex items-center justify-between">
-          <span>
-            {lastPitchResult.notes.length} vocal notes ·{' '}
-            {midiToNoteName(lastPitchResult.minMidi)}–
-            {midiToNoteName(lastPitchResult.maxMidi)}
-          </span>
-          <span className="text-[#22C55E]">
-            {lastPitchResult.detectedBpm} BPM · {lastPitchResult.detectedTimeSignature}
-          </span>
+        <div className="space-y-1.5">
+          <div className="px-2.5 py-2 rounded-md bg-[#0B0E14] border border-[#22C55E]/40 text-[11px] font-mono tabular-nums text-[#CBD5E1] space-y-1">
+            <div className="flex items-center justify-between gap-2">
+              <span>
+                {lastPitchResult.notes.length} vocal notes ·{' '}
+                {midiToNoteName(lastPitchResult.minMidi)}–
+                {midiToNoteName(lastPitchResult.maxMidi)}
+              </span>
+              <span className="text-[#22C55E]">
+                {lastPitchResult.detectedBpm} BPM · {lastPitchResult.detectedTimeSignature}
+              </span>
+            </div>
+            {lastWindowSummary && (
+              <div className="text-[10px] text-[#38BDF8] font-sans">
+                {lastWindowSummary}
+              </div>
+            )}
+          </div>
+          {lastPitchResult.isFlatDrone && (
+            <div className="px-2.5 py-2 rounded-md bg-[#451A03]/70 border border-[#F59E0B]/60 text-[11px] text-[#FDE68A] flex items-start gap-2">
+              <AlertCircle className="w-3.5 h-3.5 text-[#FBBF24] shrink-0 mt-0.5" />
+              <span>
+                Detected pitch looks nearly flat or bass-heavy. This preview may be mostly instrumental — try loading a cleaner vocal audio file.
+              </span>
+            </div>
+          )}
         </div>
       )}
 

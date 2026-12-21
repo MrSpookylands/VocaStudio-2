@@ -276,13 +276,18 @@ export function recalibrateProjectForTarget(
         ? 0.75
         : 1.0;
 
-    const nextVibDepth = Math.round(
-      clamp(
-        (n.vibrato.depthCents || (n.durationBeats >= 1.0 ? 28 : 0)) * vibScale,
-        0,
-        75
-      )
+    const isCopiedPitch = Boolean(
+      n.expressionHint && n.expressionHint.includes('Song Pitch Copy')
     );
+    const nextVibDepth = isCopiedPitch
+      ? Math.round(clamp(n.vibrato.depthCents, 0, 75))
+      : Math.round(
+          clamp(
+            (n.vibrato.depthCents || (n.durationBeats >= 1.0 ? 28 : 0)) * vibScale,
+            0,
+            75
+          )
+        );
 
     const evecTag = pickCalibratedEvec(n, voicebank, project.vocalStyle);
     const transitionStyle = pickTransitionStyle(
@@ -290,6 +295,12 @@ export function recalibrateProjectForTarget(
       project.engine,
       project.vocalStyle
     );
+
+    const copiedSuffix = isCopiedPitch
+      ? n.expressionHint?.includes('LRC')
+        ? ' · Song Pitch Copy · LRC'
+        : ' · Song Pitch Copy'
+      : '';
 
     return {
       ...n,
@@ -300,7 +311,7 @@ export function recalibrateProjectForTarget(
         ...n.vibrato,
         depthCents: nextVibDepth,
       },
-      expressionHint: `${voicebank.exportVoiceName} · ${evecTag} (${transitionStyle})`,
+      expressionHint: `${voicebank.exportVoiceName} · ${evecTag} (${transitionStyle})${copiedSuffix}`,
     };
   });
 

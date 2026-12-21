@@ -21,6 +21,19 @@ import { getTimeSignatureParts } from './musicTheory';
 import { getPhoneticTargetSpec, tokenizeLyricsForTarget } from './phonetics';
 import { recalibrateProjectForTarget } from './recalibrate';
 import type { ExtractedPitchNote } from './yinPitchTracker';
+import {
+  alignLineTokensToPitchNotes,
+  findBestLrcWindowForPreview,
+} from './previewAligner';
+
+export interface MatchedWindowInfo {
+  startSec: number;
+  endSec: number;
+  lineCount: number;
+  isExcerpt: boolean;
+  longestNoteBeats: number;
+  score: number;
+}
 
 interface SyllableToken {
   lyric: string;
@@ -51,6 +64,7 @@ export interface PlacementOptions {
   lrcLines?: LrcTimedLine[] | null;
   extractedPitchNotes?: ExtractedPitchNote[] | null;
   preserveExtractedPitches?: boolean;
+  previewDurationSec?: number;
 }
 
 const KEY_ROOT_OFFSETS: Record<string, number> = {
@@ -285,6 +299,7 @@ export function placeVocalArrangement(options: PlacementOptions): {
   lanes: AutomationLane[];
   recommendation: TuningRecommendation;
   usedMidiGuide: boolean;
+  matchedWindow?: MatchedWindowInfo | null;
 } {
   const {
     lyrics,
@@ -303,6 +318,7 @@ export function placeVocalArrangement(options: PlacementOptions): {
     lrcLines,
     extractedPitchNotes,
     preserveExtractedPitches = false,
+    previewDurationSec,
   } = options;
 
   const vb = resolveVoicebank(engine, voicebankId);
@@ -380,89 +396,221 @@ export function placeVocalArrangement(options: PlacementOptions): {
     });
   };
 
-  // Mode 1: Copy Vocal Pitch (YIN DSP Extracted Pitch + Contour Notes)
-  if (useExtractedPitch && extractedPitchNotes) {
-    const pitchStream = normalizeStreamTiming(extractedPitchNotes);
+  const beatsPerSecGlobal = Math.max(40, bpm) / 60;
+  let matchedWindow: MatchedWindowInfo | null = null;
 
-    // Map lyrics onto the extracted melody without collapsing notes into a flat straight line:
-    // 1) If lyrics <= detected notes, take the real notes 1:1 with exact varied pitches & lengths.
-    // 2) If lyrics > detected notes, tile full extracted melodic phrases and subdivide ONLY
-    //    genuinely sustained notes (max 3 slices, each >= 0.25 beats).
-    const slots: ExtractedPitchNote[] = [];
-    if (tokens.length <= pitchStream.length) {
-      for (let i = 0; i < tokens.length; i++) {
-        slots.push(pitchStream[i]);
-      }
-    } else {
-      const expandSinglePass = (
-        pass: ExtractedPitchNote[],
-        needed: number,
-        startOffsetBeat: number
-      ): ExtractedPitchNote[] => {
-        const splitCounts = new Array<number>(pass.length).fill(1);
-        let totalSlots = pass.length;
-        while (totalSlots < needed) {
+  const toExactBpmNotes = (stream: ExtractedPitchNote[]): ExtractedPitchNote[] =>
+    [...stream]
+      .sort((a, b) => {
+        const sa = typeof a.startSec === 'number' ? a.startSec : a.startBeat / beatsPerSecGlobal;
+        const sb = typeof b.startSec === 'number' ? b.startSec : b.startBeat / beatsPerSecGlobal;
+        return sa - sb;
+      })
+      .map((item) => {
+        if (
+          typeof item.startSec === 'number' &&
+          Number.isFinite(item.startSec) &&
+          typeof item.durationSec === 'number' &&
+          Number.isFinite(item.durationSec) &&
+          item.durationSec > 0
+        ) {
+          return {
+            ...item,
+            startBeat: Number((item.startSec * beatsPerSecGlobal).toFixed(3)),
+            durationBeats: Number(Math.max(0.08, item.durationSec * beatsPerSecGlobal).toFixed(3)),
+          };
+        }
+        return {
+          ...item,
+          startBeat: Number(Math.max(0, item.startBeat).toFixed(3)),
+          durationBeats: Number(Math.max(0.08, item.durationBeats).toFixed(3)),
+        };
+      });
+
+  // Shift only the intro so the first sung note starts at beat 0; keep ALL internal pauses
+  // and ALL long held note durations completely intact (no compaction, no upper duration cap).
+  const skipIntroOnlyTiming = <
+    T extends { startBeat: number; durationBeats: number }
+  >(
+    stream: T[]
+  ): T[] => {
+    if (stream.length === 0) return [];
+    const sorted = [...stream].sort((a, b) => a.startBeat - b.startBeat);
+    const introShift = Math.max(0, sorted[0].startBeat);
+    return sorted.map((item) => ({
+      ...item,
+      startBeat: Number(Math.max(0, item.startBeat - introShift).toFixed(3)),
+      durationBeats: Number(Math.max(0.08, item.durationBeats).toFixed(3)),
+    }));
+  };
+
+  // Mode 1: Copy Vocal Pitch (YIN DSP Extracted Pitch + Exact Timing + LRC Excerpt Alignment)
+  if (useExtractedPitch && extractedPitchNotes) {
+    const rawBpmNotes = toExactBpmNotes(extractedPitchNotes);
+    const copyMinDur = Math.max(0.125, spec.minNoteBeats * 0.72);
+    const inferredPreviewDur =
+      previewDurationSec && previewDurationSec > 0
+        ? previewDurationSec
+        : rawBpmNotes.reduce((maxEnd, n) => {
+            const endSec =
+              typeof n.startSec === 'number' && typeof n.durationSec === 'number'
+                ? n.startSec + n.durationSec
+                : (n.startBeat + n.durationBeats) / beatsPerSecGlobal;
+            return Math.max(maxEnd, endSec);
+          }, 0);
+
+    let activeTokens: SyllableToken[] = tokens;
+    let alignedSlots: ExtractedPitchNote[] = [];
+    let usedLrcAlignment = false;
+
+    if (lrcLines && lrcLines.length > 0 && rawBpmNotes.length > 0) {
+      const windowMatch = findBestLrcWindowForPreview(
+        lrcLines,
+        rawBpmNotes,
+        inferredPreviewDur,
+        bpm
+      );
+
+      if (windowMatch.matchedLines.length > 0) {
+        const windowLyrics = windowMatch.matchedLines.map((l) => l.text).join('\n');
+        const winTokenGroups = tokenizeLyricsForTarget(windowLyrics, languageMode, spec);
+
+        // Assign each detected vocal note strictly in order to the best LRC line window
+        // (with forgiving pickup/tail tolerance so edge notes are never dropped).
+        const noteLineBuckets: ExtractedPitchNote[][] = windowMatch.matchedLines.map(
+          () => []
+        );
+        const lineRanges = windowMatch.matchedLines.map((line) => ({
+          startSec: line.startSec - windowMatch.windowStartSec,
+          endSec: line.endSec - windowMatch.windowStartSec,
+        }));
+
+        let minLineIdx = 0;
+        for (const note of rawBpmNotes) {
+          const nStart =
+            typeof note.startSec === 'number'
+              ? note.startSec
+              : note.startBeat / beatsPerSecGlobal;
+          const nDur =
+            typeof note.durationSec === 'number'
+              ? note.durationSec
+              : note.durationBeats / beatsPerSecGlobal;
+          const mid = nStart + nDur * 0.5;
+
           let bestIdx = -1;
-          let bestScore = -1;
-          for (let g = 0; g < pass.length; g++) {
-            const nextCount = splitCounts[g] + 1;
-            const nextDur = pass[g].durationBeats / nextCount;
-            if (nextCount > 3 || nextDur < 0.25) continue;
-            const score = pass[g].durationBeats / splitCounts[g];
-            if (score > bestScore) {
-              bestScore = score;
-              bestIdx = g;
+          let bestDist = Infinity;
+          for (let li = minLineIdx; li < lineRanges.length; li++) {
+            const rng = lineRanges[li];
+            if (mid >= rng.startSec - 0.12 && mid <= rng.endSec + 0.12) {
+              bestIdx = li;
+              bestDist = 0;
+              break;
+            }
+            const dist =
+              mid < rng.startSec
+                ? rng.startSec - mid
+                : mid - rng.endSec;
+            const tol = mid < rng.startSec ? 0.55 : 0.65;
+            if (dist <= tol && dist < bestDist) {
+              bestDist = dist;
+              bestIdx = li;
             }
           }
-          if (bestIdx === -1) break;
-          splitCounts[bestIdx]++;
-          totalSlots++;
-        }
 
-        const out: ExtractedPitchNote[] = [];
-        for (let g = 0; g < pass.length && out.length < needed; g++) {
-          const count = splitCounts[g];
-          const subDur = pass[g].durationBeats / count;
-          for (let s = 0; s < count && out.length < needed; s++) {
-            out.push({
-              ...pass[g],
-              startBeat: startOffsetBeat + pass[g].startBeat + s * subDur,
-              durationBeats: subDur,
-              pitchPoints:
-                count === 1
-                  ? pass[g].pitchPoints
-                  : [
-                      { offsetRatio: 0, cents: s === 0 ? -12 : 0 },
-                      { offsetRatio: 0.35, cents: 0 },
-                      { offsetRatio: 1, cents: 0 },
-                    ],
-              vibrato:
-                s === count - 1
-                  ? pass[g].vibrato
-                  : { ...pass[g].vibrato, depthCents: 0 },
-            });
+          if (bestIdx !== -1) {
+            noteLineBuckets[bestIdx].push(note);
+            minLineIdx = bestIdx;
           }
         }
-        return out;
-      };
 
-      let cycleStart = 0;
-      const phraseLen = Math.max(
-        1,
-        pitchStream[pitchStream.length - 1].startBeat +
-          pitchStream[pitchStream.length - 1].durationBeats
-      );
-      while (slots.length < tokens.length) {
-        const remaining = tokens.length - slots.length;
-        const expanded = expandSinglePass(pitchStream, remaining, cycleStart);
-        slots.push(...expanded);
-        cycleStart += phraseLen + 0.5;
+        const matchedToks: SyllableToken[] = [];
+        const matchedSlots: ExtractedPitchNote[] = [];
+        let activeLineCount = 0;
+
+        for (let gIdx = 0; gIdx < winTokenGroups.length; gIdx++) {
+          const group = winTokenGroups[gIdx];
+          const lineNotes = noteLineBuckets[group.lineIndex] || [];
+          if (group.tokens.length === 0 || lineNotes.length === 0) continue;
+
+          const lineAligned = alignLineTokensToPitchNotes(
+            lineNotes,
+            group.tokens.length,
+            copyMinDur
+          );
+          if (lineAligned.length === 0) continue;
+
+          activeLineCount++;
+          const pairCount = Math.min(group.tokens.length, lineAligned.length);
+          for (let tIdx = 0; tIdx < pairCount; tIdx++) {
+            const tok = group.tokens[tIdx];
+            matchedToks.push({
+              lyric: tok.lyric,
+              phoneme: tok.phoneme,
+              language: tok.language,
+              sourceWord: tok.sourceWord,
+              lineIndex: activeLineCount - 1,
+              isLineStart: tIdx === 0,
+              isLineEnd: tIdx === pairCount - 1,
+              onsetOffsetMs: tok.onsetOffsetMs,
+              isStressed: tok.isStressed,
+            });
+            matchedSlots.push(lineAligned[tIdx]);
+          }
+        }
+
+        if (matchedToks.length > 0 && matchedSlots.length === matchedToks.length) {
+          activeTokens = matchedToks;
+          alignedSlots = skipIntroOnlyTiming(matchedSlots);
+          usedLrcAlignment = true;
+
+          const longestBeat = alignedSlots.reduce(
+            (mx, s) => Math.max(mx, s.durationBeats),
+            0
+          );
+          matchedWindow = {
+            startSec: windowMatch.windowStartSec,
+            endSec: windowMatch.windowEndSec,
+            lineCount: activeLineCount,
+            isExcerpt: windowMatch.isExcerpt,
+            longestNoteBeats: Number(longestBeat.toFixed(2)),
+            score: windowMatch.score,
+          };
+        }
       }
     }
 
-    for (let i = 0; i < tokens.length; i++) {
-      const tok = tokens[i];
-      const slot = slots[i];
+    // Fallback when no LRC timestamps are available: skip intro only, preserve exact
+    // note lengths and internal pauses, and never tile a flat repeating rhythm.
+    if (!usedLrcAlignment) {
+      const pitchStream = skipIntroOnlyTiming(rawBpmNotes);
+      if (tokens.length <= pitchStream.length) {
+        alignedSlots = pitchStream.slice(0, tokens.length).map((n) => ({ ...n }));
+      } else {
+        alignedSlots = alignLineTokensToPitchNotes(
+          pitchStream,
+          tokens.length,
+          copyMinDur
+        );
+      }
+      activeTokens = tokens.slice(0, alignedSlots.length);
+
+      const longestBeat = alignedSlots.reduce(
+        (mx, s) => Math.max(mx, s.durationBeats),
+        0
+      );
+      matchedWindow = {
+        startSec: rawBpmNotes[0]?.startSec ?? 0,
+        endSec: inferredPreviewDur,
+        lineCount: new Set(activeTokens.map((t) => t.lineIndex)).size,
+        isExcerpt: false,
+        longestNoteBeats: Number(longestBeat.toFixed(2)),
+        score: 0,
+      };
+    }
+
+    for (let i = 0; i < activeTokens.length; i++) {
+      const tok = activeTokens[i];
+      const slot = alignedSlots[i];
       const prev = placedNotes[placedNotes.length - 1];
 
       let startBeat = Math.max(0, slot.startBeat);
@@ -499,16 +647,13 @@ export function placeVocalArrangement(options: PlacementOptions): {
       const safePitch = preserveExtractedPitches
         ? Math.max(40, Math.min(88, Math.round(slot.midiPitch)))
         : foldPitchToRange(slot.midiPitch, vb.minMidi, vb.maxMidi);
-      const copyMinDur = Math.max(0.125, spec.minNoteBeats * 0.72);
-      const rawClamped = Math.max(copyMinDur, slot.durationBeats);
-      const dur = Number(
-        (spec.maxNoteBeats ? Math.min(spec.maxNoteBeats, rawClamped) : rawClamped).toFixed(3)
-      );
+      // Do NOT cap durationBeats with spec.maxNoteBeats when copying exact vocal pitch
+      const dur = Number(Math.max(copyMinDur, slot.durationBeats).toFixed(3));
       const cleanPitchPoints: PitchPoint[] =
         slot.pitchPoints && slot.pitchPoints.length >= 2
           ? slot.pitchPoints.map((pt) => ({
               offsetRatio: Math.max(0, Math.min(1, pt.offsetRatio)),
-              cents: Math.round(Math.max(-65, Math.min(65, pt.cents))),
+              cents: Math.round(Math.max(-90, Math.min(90, pt.cents))),
             }))
           : [
               { offsetRatio: 0, cents: 0 },
@@ -530,7 +675,9 @@ export function placeVocalArrangement(options: PlacementOptions): {
         vibrato: slot.vibrato,
         pitchPoints: cleanPitchPoints,
         evecTag: 'Normal',
-        expressionHint: `${tok.sourceWord} -> ${tok.lyric} [${tok.phoneme}] · Song Pitch Copy`,
+        expressionHint: usedLrcAlignment
+          ? `${tok.sourceWord} -> ${tok.lyric} [${tok.phoneme}] · Song Pitch Copy · LRC`
+          : `${tok.sourceWord} -> ${tok.lyric} [${tok.phoneme}] · Song Pitch Copy`,
       });
     }
   } else if (usedMidiGuide && midiGuideNotes) {
@@ -1019,5 +1166,6 @@ export function placeVocalArrangement(options: PlacementOptions): {
     lanes: calibrated.lanes,
     recommendation: calibrated.recommendation,
     usedMidiGuide,
+    matchedWindow,
   };
 }

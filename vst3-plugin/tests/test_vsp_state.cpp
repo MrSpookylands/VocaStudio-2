@@ -95,6 +95,21 @@ int main(int argc, char** argv) {
   }
   assert(sawBoundaryOff);
 
+  // 4b. Verify exact loop-boundary NoteOff wrap (start 3.0 + dur 1.0 == loop 4.0)
+  VspArrangement boundaryArr;
+  boundaryArr.bpm = 120.0;
+  boundaryArr.notes = {
+      {"end", "eh n d", "en", 3.0, 1.0, 62, 100, false, 0.0, 5.5, 0.5},
+  };
+  auto boundaryEvents = collectBlockMidiEvents(boundaryArr, 3.5, 4.5, 1000, 0, true, 4.0);
+  bool sawBoundaryOff = false;
+  for (const auto& ev : boundaryEvents) {
+    if (!ev.isNoteOn && ev.pitch == 62 && ev.sampleOffset == 500) {
+      sawBoundaryOff = true;
+    }
+  }
+  assert(sawBoundaryOff);
+
   // 5. Optional cross-language check: pass a TS-exported .vstpreset file path as argv[1]
   if (argc >= 2) {
     std::ifstream ifs(argv[1], std::ios::binary);

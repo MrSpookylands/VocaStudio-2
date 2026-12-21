@@ -28,7 +28,7 @@ export interface ResolvedSongPayload {
 const REQUEST_TIMEOUT_MS = 8500;
 const MAX_METADATA_BYTES = 1024 * 1024 * 2; // 2 MB HTML/JSON cap (Genius pages can exceed 1 MB)
 const MAX_AUDIO_PROXY_BYTES = 15 * 1024 * 1024; // 15 MB audio stream cap
-const USER_AGENT = 'VocaStudio/1.7.7 (+https://vocastudio.app)';
+const USER_AGENT = 'VocaStudio/1.7.8 (+https://vocastudio.app)';
 
 interface ItunesTrackItem {
   previewUrl?: string;

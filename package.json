@@ -1,7 +1,7 @@
 {
   "name": "vocastudio",
   "private": true,
-  "version": "1.7.7",
+  "version": "1.7.8",
   "description": "VocaStudio — Vocal Synthesizer Phrasing & Tuning Studio",
   "author": "VocaStudio",
   "type": "module",

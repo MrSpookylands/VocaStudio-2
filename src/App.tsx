@@ -944,8 +944,10 @@ export default function App() {
         melodyContour: project.melodyContour || 'arch',
         rhythmicDensity: project.rhythmicDensity || 'balanced',
         breathRule: project.breathRule || 'line-break',
+        lrcLines: payload.lrcLines && payload.lrcLines.length > 0 ? payload.lrcLines : null,
         extractedPitchNotes: payload.pitchResult.notes,
         preserveExtractedPitches: payload.preserveRange,
+        previewDurationSec: payload.previewDurationSec ?? payload.pitchResult.analyzedSec,
       });
 
       const nextProject: ArrangementProject = {
@@ -974,8 +976,12 @@ export default function App() {
       setSelectedNoteId(nextProject.notes[0]?.id || null);
       setNeedsRetune(false);
       centerRollOnNotes(nextProject.notes);
+      const winNote =
+        placed.matchedWindow && placed.matchedWindow.isExcerpt
+          ? ` · ${placed.matchedWindow.lineCount} LRC lines`
+          : '';
       showToast(
-        `Copied vocal pitch (${payload.pitchResult.notes.length} notes at ${nextBpm} BPM · ${nextTimeSig})`
+        `Copied vocal pitch (${nextProject.notes.filter((n) => !n.isBreath).length} notes at ${nextBpm} BPM · ${nextTimeSig}${winNote})`
       );
     } catch (err) {
       setErrorMsg(
@@ -1012,6 +1018,7 @@ export default function App() {
         lrcLines: payload.lrcLines.length > 0 ? payload.lrcLines : null,
         extractedPitchNotes: payload.pitchResult.notes,
         preserveExtractedPitches: payload.preserveRange,
+        previewDurationSec: payload.previewDurationSec ?? payload.pitchResult.analyzedSec,
       });
 
       const nextProject: ArrangementProject = {
@@ -1040,8 +1047,12 @@ export default function App() {
       setSelectedNoteId(nextProject.notes[0]?.id || null);
       setNeedsRetune(false);
       centerRollOnNotes(nextProject.notes);
+      const winNote =
+        placed.matchedWindow && placed.matchedWindow.isExcerpt
+          ? ` · ${placed.matchedWindow.lineCount} LRC lines`
+          : '';
       showToast(
-        `Matched "${nextProject.title}" lyrics & vocal pitch (${nextBpm} BPM · ${nextTimeSig})`
+        `Matched "${nextProject.title}" lyrics & vocal pitch (${nextBpm} BPM · ${nextTimeSig}${winNote})`
       );
     } catch (err) {
       setErrorMsg(
