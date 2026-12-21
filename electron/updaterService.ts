@@ -56,7 +56,8 @@ const DOWNLOAD_TIMEOUT_MS = 10 * 60 * 1000;
 const MAX_MANIFEST_BYTES = 1024 * 1024; // 1 MB
 const MAX_PATCH_BYTES = 50 * 1024 * 1024; // 50 MB safety cap for app.asar
 const MAX_ZIP_BYTES = 600 * 1024 * 1024; // 600 MB safety cap for full zip / portable exe
-const HANDSHAKE_PRIMARY_TIMEOUT_MS = 4_000;
+const HANDSHAKE_PRIMARY_TIMEOUT_MS = 6_000;
+const HANDSHAKE_SHELL_OPEN_TIMEOUT_MS = 6_000;
 const HANDSHAKE_FALLBACK_TIMEOUT_MS = 5_000;
 const HANDSHAKE_POLL_INTERVAL_MS = 150;
 
@@ -122,26 +123,30 @@ function sanitizeVersionToken(raw: string): string {
     .slice(0, 32);
 }
 
-function sanitizeConfigLine(raw: string): string {
-  return String(raw || '').replace(/[\r\n]/g, '').trim();
+function escapeCmdSetValue(raw: string): string {
+  return String(raw || '')
+    .replace(/[\r\n"]/g, '')
+    .replace(/%/g, '%%')
+    .trim();
 }
 
 export function serializeUpdateApplyConfig(cfg: UpdateApplyConfig): string {
   const lines = [
-    String(Math.max(0, Math.floor(cfg.targetPid))),
-    sanitizeConfigLine(cfg.installDir).replace(/[\\/]+$/, ''),
-    sanitizeConfigLine(cfg.exePath),
-    sanitizeConfigLine(cfg.portableExePath || ''),
-    cfg.mode,
-    sanitizeConfigLine(cfg.payloadPath),
-    sanitizeConfigLine(cfg.expectedSha256).toLowerCase(),
-    String(Math.max(0, Math.floor(cfg.expectedSizeBytes))),
-    sanitizeVersionToken(cfg.targetVersion),
-    sanitizeVersionToken(cfg.previousVersion),
-    sanitizeConfigLine(cfg.logPath),
-    sanitizeConfigLine(cfg.resultPath),
-    sanitizeConfigLine(cfg.startedFlagPath),
-    sanitizeConfigLine(cfg.updatesDir).replace(/[\\/]+$/, ''),
+    '@echo off',
+    `set "VS_PID=${Math.max(0, Math.floor(cfg.targetPid))}"`,
+    `set "VS_INSTALL_DIR=${escapeCmdSetValue(cfg.installDir).replace(/[\\/]+$/, '')}"`,
+    `set "VS_EXE_PATH=${escapeCmdSetValue(cfg.exePath)}"`,
+    `set "VS_PORTABLE_EXE=${escapeCmdSetValue(cfg.portableExePath || '')}"`,
+    `set "VS_MODE=${cfg.mode}"`,
+    `set "VS_PAYLOAD=${escapeCmdSetValue(cfg.payloadPath)}"`,
+    `set "VS_EXPECTED_SHA=${escapeCmdSetValue(cfg.expectedSha256).toLowerCase()}"`,
+    `set "VS_EXPECTED_SIZE=${Math.max(0, Math.floor(cfg.expectedSizeBytes))}"`,
+    `set "VS_TARGET_VER=${sanitizeVersionToken(cfg.targetVersion)}"`,
+    `set "VS_PREV_VER=${sanitizeVersionToken(cfg.previousVersion)}"`,
+    `set "VS_LOG=${escapeCmdSetValue(cfg.logPath)}"`,
+    `set "VS_RESULT=${escapeCmdSetValue(cfg.resultPath)}"`,
+    `set "VS_STARTED=${escapeCmdSetValue(cfg.startedFlagPath)}"`,
+    `set "VS_UPDATES_DIR=${escapeCmdSetValue(cfg.updatesDir).replace(/[\\/]+$/, '')}"`,
   ];
   return lines.join('\r\n') + '\r\n';
 }
@@ -163,50 +168,43 @@ function isDirWritable(dirPath: string): boolean {
 
 /**
  * Generates an ASCII-safe, PowerShell-free Windows batch updater helper.
- * Reads configuration line-by-line via `set /p` with delayed expansion disabled
- * so spaces, parentheses, and `&` characters in user folder paths are preserved safely.
+ * Writes the startup handshake immediately on entry via %~dp0, loads configuration via
+ * call "%CFG_FILE%" with delayed expansion disabled (safe for spaces, parentheses, &, !, and %),
+ * and avoids multi-line parenthesized blocks around user-provided paths.
  */
 export function buildWindowsCmdUpdaterScript(): string {
   return [
     '@echo off',
     'setlocal DisableDelayedExpansion',
+    '> "%~dp0apply-update-started.flag" echo STARTED',
+    '>> "%~dp0apply-update.log" echo [%DATE% %TIME%] apply-update.cmd started (arg1=%~1)',
     'title VocaStudio Updater',
     'color 0F',
     '',
     'set "CFG_FILE=%~1"',
-    'if "%CFG_FILE%"=="" set "CFG_FILE=%~dp0apply-update-config.txt"',
-    'if not exist "%CFG_FILE%" (',
-    '  echo [ERROR] Update configuration file not found:',
-    '  echo   %CFG_FILE%',
-    '  echo.',
+    'if "%CFG_FILE%"=="" set "CFG_FILE=%~dp0apply-update-config.cmd"',
+    'if exist "%CFG_FILE%" goto load_cfg',
+    '>> "%~dp0apply-update.log" echo [%DATE% %TIME%] ERROR: Update configuration file not found: %CFG_FILE%',
+    'echo [ERROR] Update configuration file not found:',
+    'echo   %CFG_FILE%',
+    'echo.',
+    'pause',
+    'exit /b 10',
+    '',
+    ':load_cfg',
+    'call "%CFG_FILE%"',
+    'if errorlevel 1 (',
+    '  >> "%~dp0apply-update.log" echo [%DATE% %TIME%] ERROR: Failed to load config file.',
+    '  echo [ERROR] Failed to load update configuration file.',
     '  pause',
-    '  exit /b 10',
+    '  exit /b 11',
     ')',
     '',
-    '< "%CFG_FILE%" (',
-    '  set /p "VS_PID="',
-    '  set /p "VS_INSTALL_DIR="',
-    '  set /p "VS_EXE_PATH="',
-    '  set /p "VS_PORTABLE_EXE="',
-    '  set /p "VS_MODE="',
-    '  set /p "VS_PAYLOAD="',
-    '  set /p "VS_EXPECTED_SHA="',
-    '  set /p "VS_EXPECTED_SIZE="',
-    '  set /p "VS_TARGET_VER="',
-    '  set /p "VS_PREV_VER="',
-    '  set /p "VS_LOG="',
-    '  set /p "VS_RESULT="',
-    '  set /p "VS_STARTED="',
-    '  set /p "VS_UPDATES_DIR="',
-    ')',
-    '',
-    'if "%VS_MODE%"=="portable" if not "%VS_PORTABLE_EXE%"=="" (',
-    '  set "VS_LAUNCH_EXE=%VS_PORTABLE_EXE%"',
-    ') else (',
-    '  set "VS_LAUNCH_EXE=%VS_EXE_PATH%"',
-    ')',
-    'for %%I in ("%VS_LAUNCH_EXE%") do set "VS_LAUNCH_DIR=%%~dpI"',
-    'if "%VS_LAUNCH_DIR:~-1%"=="\\" set "VS_LAUNCH_DIR=%VS_LAUNCH_DIR:~0,-1%"',
+    'set "VS_LAUNCH_EXE=%VS_EXE_PATH%"',
+    'if "%VS_MODE%"=="portable" if not "%VS_PORTABLE_EXE%"=="" set "VS_LAUNCH_EXE=%VS_PORTABLE_EXE%"',
+    'set "VS_LAUNCH_DIR="',
+    'if defined VS_LAUNCH_EXE for %%I in ("%VS_LAUNCH_EXE%") do set "VS_LAUNCH_DIR=%%~dpI"',
+    'if defined VS_LAUNCH_DIR if "%VS_LAUNCH_DIR:~-1%"=="\\" set "VS_LAUNCH_DIR=%VS_LAUNCH_DIR:~0,-1%"',
     '',
     'title VocaStudio Updater v%VS_TARGET_VER%',
     'echo ============================================================',
@@ -214,13 +212,11 @@ export function buildWindowsCmdUpdaterScript(): string {
     'echo ============================================================',
     'echo.',
     '',
-    'if not "%VS_STARTED%"=="" > "%VS_STARTED%" echo STARTED',
-    'if not "%VS_LOG%"=="" (',
-    '  >> "%VS_LOG%" echo [%DATE% %TIME%] === VocaStudio updater started mode=%VS_MODE% from=%VS_PREV_VER% to=%VS_TARGET_VER% ===',
-    '  >> "%VS_LOG%" echo [%DATE% %TIME%] installDir=%VS_INSTALL_DIR%',
-    '  >> "%VS_LOG%" echo [%DATE% %TIME%] payload=%VS_PAYLOAD%',
-    '  >> "%VS_LOG%" echo [%DATE% %TIME%] launchExe=%VS_LAUNCH_EXE%',
-    ')',
+    'if defined VS_STARTED > "%VS_STARTED%" echo STARTED',
+    'if defined VS_LOG >> "%VS_LOG%" echo [%DATE% %TIME%] === VocaStudio updater started mode=%VS_MODE% from=%VS_PREV_VER% to=%VS_TARGET_VER% ===',
+    'if defined VS_LOG >> "%VS_LOG%" echo [%DATE% %TIME%] installDir=%VS_INSTALL_DIR%',
+    'if defined VS_LOG >> "%VS_LOG%" echo [%DATE% %TIME%] payload=%VS_PAYLOAD%',
+    'if defined VS_LOG >> "%VS_LOG%" echo [%DATE% %TIME%] launchExe=%VS_LAUNCH_EXE%',
     '',
     'set "VS_ERR_MSG="',
     'set "VS_DID_BACKUP=0"',
@@ -446,11 +442,8 @@ export function buildWindowsCmdUpdaterScript(): string {
     'echo [WARN] Restoring previous version after error...',
     'del /F /Q "%VS_ASAR_STG%" >NUL 2>&1',
     'del /F /Q "%VS_PORTABLE_STG%" >NUL 2>&1',
-    'if "%VS_MODE%"=="portable" (',
-    '  if "%VS_DID_BACKUP%"=="1" if exist "%VS_PORTABLE_BAK%" copy /Y "%VS_PORTABLE_BAK%" "%VS_PORTABLE_EXE%" >NUL 2>&1',
-    ') else (',
-    '  if "%VS_DID_BACKUP%"=="1" if exist "%VS_ASAR_BAK%" copy /Y "%VS_ASAR_BAK%" "%VS_ASAR%" >NUL 2>&1',
-    ')',
+    'if "%VS_MODE%"=="portable" if "%VS_DID_BACKUP%"=="1" if exist "%VS_PORTABLE_BAK%" copy /Y "%VS_PORTABLE_BAK%" "%VS_PORTABLE_EXE%" >NUL 2>&1',
+    'if not "%VS_MODE%"=="portable" if "%VS_DID_BACKUP%"=="1" if exist "%VS_ASAR_BAK%" copy /Y "%VS_ASAR_BAK%" "%VS_ASAR%" >NUL 2>&1',
     'goto fail',
     '',
     ':fail',
@@ -480,41 +473,44 @@ export function buildWindowsCmdUpdaterScript(): string {
     '',
     ':maybe_capture_hash',
     'if defined VS_HASH_TMP exit /b 0',
-    'echo %~1| findstr /R /I "^[0-9a-f][0-9a-f ]*$" >NUL',
+    'set "VS_HASH_LINE=%~1"',
+    'if not defined VS_HASH_LINE exit /b 0',
+    'echo(%~1| findstr /R /I "^[0-9a-f][0-9a-f ]*$" >NUL',
     'if not errorlevel 1 set "VS_HASH_TMP=%~1"',
     'exit /b 0',
     '',
     ':write_result',
-    'if "%VS_RESULT%"=="" exit /b 0',
-    '> "%VS_RESULT%" (',
-    '  echo {',
-    '  echo   "ok": %~1,',
-    '  echo   "mode": "%VS_MODE%",',
-    '  echo   "targetVersion": "%VS_TARGET_VER%",',
-    '  echo   "previousVersion": "%VS_PREV_VER%",',
-    '  echo   "message": "%~2",',
-    '  echo   "timestamp": "%DATE% %TIME%"',
-    '  echo }',
-    ')',
+    'if not defined VS_RESULT exit /b 0',
+    '> "%VS_RESULT%" echo {',
+    '>> "%VS_RESULT%" echo   "ok": %~1,',
+    '>> "%VS_RESULT%" echo   "mode": "%VS_MODE%",',
+    '>> "%VS_RESULT%" echo   "targetVersion": "%VS_TARGET_VER%",',
+    '>> "%VS_RESULT%" echo   "previousVersion": "%VS_PREV_VER%",',
+    '>> "%VS_RESULT%" echo   "message": "%~2",',
+    '>> "%VS_RESULT%" echo   "timestamp": "%DATE% %TIME%"',
+    '>> "%VS_RESULT%" echo }',
     'exit /b 0',
     '',
     ':relaunch_app',
-    'if not exist "%VS_LAUNCH_EXE%" (',
-    '  if not "%VS_LOG%"=="" >> "%VS_LOG%" echo [%DATE% %TIME%] WARNING: Relaunch executable not found: %VS_LAUNCH_EXE%',
-    '  echo [WARN] Could not find VocaStudio executable to relaunch:',
-    '  echo   %VS_LAUNCH_EXE%',
-    '  exit /b 1',
-    ')',
-    'if not "%VS_LOG%"=="" >> "%VS_LOG%" echo [%DATE% %TIME%] Relaunching: %VS_LAUNCH_EXE%',
+    'if not defined VS_LAUNCH_EXE goto relaunch_missing',
+    'if not exist "%VS_LAUNCH_EXE%" goto relaunch_missing',
+    'if defined VS_LOG >> "%VS_LOG%" echo [%DATE% %TIME%] Relaunching: %VS_LAUNCH_EXE%',
     'set "VOCASTUDIO_UPDATE_CONFIG="',
     'set "VS_ZIP_IN="',
     'set "VS_ZIP_OUT="',
-    'start "" /D "%VS_LAUNCH_DIR%" "%VS_LAUNCH_EXE%"',
+    'if defined VS_LAUNCH_DIR start "" /D "%VS_LAUNCH_DIR%" "%VS_LAUNCH_EXE%"',
+    'if not defined VS_LAUNCH_DIR start "" "%VS_LAUNCH_EXE%"',
     'if errorlevel 1 (',
-    '  if not "%VS_LOG%"=="" >> "%VS_LOG%" echo [%DATE% %TIME%] start failed; trying explorer.exe fallback.',
+    '  if defined VS_LOG >> "%VS_LOG%" echo [%DATE% %TIME%] start failed; trying explorer.exe fallback.',
     '  start "" explorer.exe "%VS_LAUNCH_EXE%"',
     ')',
     'exit /b 0',
+    '',
+    ':relaunch_missing',
+    'if defined VS_LOG >> "%VS_LOG%" echo [%DATE% %TIME%] WARNING: Relaunch executable not found: %VS_LAUNCH_EXE%',
+    'echo [WARN] Could not find VocaStudio executable to relaunch:',
+    'echo   %VS_LAUNCH_EXE%',
+    'exit /b 1',
     '',
   ].join('\r\n');
 }
@@ -1384,6 +1380,7 @@ export class DesktopUpdaterService {
   ): Promise<{ ok: boolean; error?: string }> {
     const cmdExe = getWindowsSystemExe('cmd.exe');
     const safeScript = scriptPath.replace(/"/g, '');
+    const safeDir = updatesDir.replace(/"/g, '');
 
     return await new Promise<{ ok: boolean; error?: string }>((resolve) => {
       let settled = false;
@@ -1394,11 +1391,19 @@ export class DesktopUpdaterService {
       };
 
       try {
-        // Use cmd.exe /d /s /c "start "VocaStudio Updater" "<cmdExe>" /d /c ""<script>"""
-        // so Windows opens an independent visible console window that survives app.exit(0),
-        // handles spaces/parentheses in user paths, and auto-closes only on success.
-        const startLine = `"start "VocaStudio Updater" "${cmdExe}" /d /c ""${safeScript}"""`;
-        const child = spawn(cmdExe, ['/d', '/s', '/c', startLine], {
+        // First char after /c is "s" (not a quote), so cmd.exe preserves all quotes verbatim:
+        //   cmd.exe /d /c start "VocaStudio Updater" /D "<updatesDir>" "<scriptPath>"
+        // This opens a clean, independent console window that survives app.exit(0).
+        const args = [
+          '/d',
+          '/c',
+          'start',
+          '"VocaStudio Updater"',
+          '/D',
+          `"${safeDir}"`,
+          `"${safeScript}"`,
+        ];
+        const child = spawn(cmdExe, args, {
           detached: true,
           shell: false,
           windowsHide: false,
@@ -1414,6 +1419,14 @@ export class DesktopUpdaterService {
           done({ ok: false, error: err.message });
         });
 
+        child.once('exit', (code) => {
+          if (code && code !== 0) {
+            void fs
+              .appendFile(logPath, `[${new Date().toISOString()}] Primary cmd launcher exited with code ${code}.\r\n`, 'utf-8')
+              .catch(() => {});
+          }
+        });
+
         child.once('spawn', () => {
           child.unref();
           done({ ok: true });
@@ -1426,6 +1439,29 @@ export class DesktopUpdaterService {
         done({ ok: false, error: msg });
       }
     });
+  }
+
+  private async launchShellOpenFallback(
+    scriptPath: string,
+    logPath: string
+  ): Promise<{ ok: boolean; error?: string }> {
+    try {
+      // Electron shell.openPath invokes Windows ShellExecuteW("open", scriptPath), matching a user double-click.
+      const errMsg = await shell.openPath(scriptPath);
+      if (errMsg) {
+        await fs
+          .appendFile(logPath, `[${new Date().toISOString()}] shell.openPath fallback error: ${errMsg}\r\n`, 'utf-8')
+          .catch(() => {});
+        return { ok: false, error: errMsg };
+      }
+      return { ok: true };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Unable to open updater via ShellExecute.';
+      await fs
+        .appendFile(logPath, `[${new Date().toISOString()}] shell.openPath fallback exception: ${msg}\r\n`, 'utf-8')
+        .catch(() => {});
+      return { ok: false, error: msg };
+    }
   }
 
   private async launchExplorerFallback(
@@ -1460,6 +1496,14 @@ export class DesktopUpdaterService {
             .appendFile(logPath, `[${new Date().toISOString()}] Explorer fallback error: ${err.message}\r\n`, 'utf-8')
             .catch(() => {});
           done({ ok: false, error: err.message });
+        });
+
+        child.once('exit', (code) => {
+          if (code && code !== 0 && code !== 1) {
+            void fs
+              .appendFile(logPath, `[${new Date().toISOString()}] Explorer fallback exited with code ${code}.\r\n`, 'utf-8')
+              .catch(() => {});
+          }
         });
 
         child.once('spawn', () => {
@@ -1538,7 +1582,8 @@ export class DesktopUpdaterService {
 
     const updatesDir = getUpdatesDir();
     const scriptPath = path.join(updatesDir, 'apply-update.cmd');
-    const configPath = path.join(updatesDir, 'apply-update-config.txt');
+    const configPath = path.join(updatesDir, 'apply-update-config.cmd');
+    const legacyConfigPath = path.join(updatesDir, 'apply-update-config.txt');
     const logPath = getApplyLogPath();
     const resultPath = getApplyResultPath();
     const startedFlagPath = getApplyStartedFlagPath();
@@ -1546,6 +1591,7 @@ export class DesktopUpdaterService {
     await fs.mkdir(updatesDir, { recursive: true });
     await fs.rm(resultPath, { force: true }).catch(() => {});
     await fs.rm(startedFlagPath, { force: true }).catch(() => {});
+    await fs.rm(legacyConfigPath, { force: true }).catch(() => {});
 
     const targetVersion = this.availableManifest?.version || '';
     const applyConfig: UpdateApplyConfig = {
@@ -1576,7 +1622,7 @@ export class DesktopUpdaterService {
       .catch(() => {});
     await this.persistSettings(app.getVersion(), targetVersion || null);
 
-    // Attempt 1: Visible independent console via cmd.exe start
+    // Attempt 1: Visible independent console via clean cmd.exe /d /c start
     const primary = await this.launchVisibleCmdUpdater(
       scriptPath,
       updatesDir,
@@ -1590,12 +1636,30 @@ export class DesktopUpdaterService {
       );
     }
 
-    // Attempt 2: Launch apply-update.cmd via Explorer outside Electron's process tree
+    // Attempt 2: Native Windows ShellExecuteW ("open") via Electron shell.openPath
     if (!confirmedStarted) {
       await fs
         .appendFile(
           logPath,
-          `[${new Date().toISOString()}] Startup handshake not seen from cmd start; trying explorer.exe fallback.\r\n`,
+          `[${new Date().toISOString()}] Startup handshake not seen from cmd start; trying shell.openPath fallback.\r\n`,
+          'utf-8'
+        )
+        .catch(() => {});
+      const shellRes = await this.launchShellOpenFallback(scriptPath, logPath);
+      if (shellRes.ok) {
+        confirmedStarted = await this.waitForStartedFlag(
+          startedFlagPath,
+          HANDSHAKE_SHELL_OPEN_TIMEOUT_MS
+        );
+      }
+    }
+
+    // Attempt 3: Launch apply-update.cmd via Explorer outside Electron's process tree
+    if (!confirmedStarted) {
+      await fs
+        .appendFile(
+          logPath,
+          `[${new Date().toISOString()}] Startup handshake not seen from shell.openPath; trying explorer.exe fallback.\r\n`,
           'utf-8'
         )
         .catch(() => {});

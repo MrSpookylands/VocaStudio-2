@@ -3,7 +3,7 @@ import { contextBridge, ipcRenderer, type IpcRendererEvent } from 'electron';
 contextBridge.exposeInMainWorld('vocastudioDesktop', {
   isDesktop: true,
   platform: process.platform,
-  appVersion: process.env.npm_package_version || '1.7.8',
+  appVersion: process.env.npm_package_version || '1.7.9',
   resolveSongLink: (params: {
     url?: string;
     query?: string;

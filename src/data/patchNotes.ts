@@ -2,6 +2,21 @@ import type { PatchNoteEntry } from '../types/studio';
 
 export const PATCH_NOTES: PatchNoteEntry[] = [
   {
+    version: '1.7.9',
+    date: 'Dec 20, 2026',
+    title: 'Windows Updater Handshake & Relaunch Fix',
+    summary:
+      'Fixed the "Updater handshake timed out" error when running Restart & Apply on Windows by fixing cmd.exe launch quoting, writing the startup handshake immediately on entry, replacing fragile config redirection with a safe .cmd config script, fixing relaunch path resolution, and adding a native ShellExecute fallback.',
+    changes: [
+      'Fixed cmd.exe /d /c start launch quoting (removed nested cmd.exe, /s quote stripping, and triple-quoted script path) so Windows reliably opens the visible VocaStudio Updater console window.',
+      'Added Electron shell.openPath (native Windows ShellExecuteW) as the primary fallback before explorer.exe, plus exit-code logging for both launchers.',
+      'Updated apply-update.cmd to write apply-update-started.flag and an early log entry immediately on line 3 using %~dp0 before reading config.',
+      'Replaced the fragile set /p redirected config block with a safe call apply-update-config.cmd script (with DisableDelayedExpansion and %% escaping) so spaces, parentheses, &, !, and % in user folder paths are preserved cleanly.',
+      'Fixed a Windows batch bug where VS_LAUNCH_EXE remained empty on patch updates (nested if ... else), and flattened multi-line parenthesized blocks in rollback, logging, and result writing.',
+      'Bumped app, updater, and VST3 plugin versions to 1.7.9.',
+    ],
+  },
+  {
     version: '1.7.8',
     date: 'Dec 20, 2026',
     title: 'Exact Vocal Pitch Copy, Stereo Vocal Isolation & LRC Preview Alignment',
