@@ -234,7 +234,7 @@ export function recalibrateProjectForTarget(
   const spec = getPhoneticTargetSpec(
     project.engine,
     voicebank,
-    project.openUtauMode || 'diffsinger'
+    project.openUtauMode || 'continuous'
   );
   const adaptedNotes = options.skipPhoneticAdapt
     ? project.notes
@@ -340,7 +340,7 @@ export function recalibrateProjectForTarget(
   const baseRec = buildFallbackRecommendation(
     project.engine,
     project.vocalStyle,
-    project.openUtauMode || 'diffsinger'
+    project.openUtauMode || 'continuous'
   );
 
   const rangeStr = `${midiToNoteName(voicebank.minMidi)}–${midiToNoteName(

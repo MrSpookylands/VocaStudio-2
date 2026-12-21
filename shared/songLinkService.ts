@@ -28,7 +28,36 @@ export interface ResolvedSongPayload {
 const REQUEST_TIMEOUT_MS = 8500;
 const MAX_METADATA_BYTES = 1024 * 1024 * 2; // 2 MB HTML/JSON cap (Genius pages can exceed 1 MB)
 const MAX_AUDIO_PROXY_BYTES = 15 * 1024 * 1024; // 15 MB audio stream cap
-const USER_AGENT = 'VocaStudio/1.7.5 (+https://vocastudio.app)';
+const USER_AGENT = 'VocaStudio/1.7.7 (+https://vocastudio.app)';
+
+interface ItunesTrackItem {
+  previewUrl?: string;
+  trackName?: string;
+  artistName?: string;
+  collectionName?: string;
+  trackTimeMillis?: number;
+}
+
+interface DeezerTrackItem {
+  id?: string | number;
+  title?: string;
+  preview?: string;
+  duration?: number;
+  artist?: { name?: string };
+  album?: { title?: string };
+}
+
+interface ArchiveFileItem {
+  name?: string;
+  size?: string | number;
+}
+
+interface OdesliEntity {
+  id?: string | number;
+  apiProvider?: string;
+  title?: string;
+  artistName?: string;
+}
 const BROWSER_USER_AGENT =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36';
 
@@ -1058,7 +1087,9 @@ async function lookupCatalogPreview(
       const res = await safeFetchText(`https://itunes.apple.com/lookup?id=${encodeURIComponent(itunesId)}&entity=song`);
       if (res.ok) {
         const data = JSON.parse(res.text);
-        const track = Array.isArray(data.results) ? data.results.find((r: any) => r.previewUrl || r.trackName) : null;
+        const track = Array.isArray(data.results)
+          ? (data.results as ItunesTrackItem[]).find((r) => r.previewUrl || r.trackName)
+          : null;
         if (track) {
           result = {
             ...result,
@@ -1086,8 +1117,8 @@ async function lookupCatalogPreview(
           const data = JSON.parse(res.text);
           const list = Array.isArray(data?.data) ? data.data : [];
           if (list.length > 0) {
-            const ranked = [...list]
-              .map((t: any) => ({
+            const ranked = [...(list as DeezerTrackItem[])]
+              .map((t) => ({
                 t,
                 score:
                   scoreTrackSimilarity(
@@ -1144,10 +1175,12 @@ async function lookupCatalogPreview(
       );
       if (res.ok) {
         const data = JSON.parse(res.text);
-        const list = Array.isArray(data?.results) ? data.results.filter((t: any) => Boolean(t.previewUrl)) : [];
+        const list = Array.isArray(data?.results)
+          ? (data.results as ItunesTrackItem[]).filter((t) => Boolean(t.previewUrl))
+          : [];
         if (list.length > 0) {
           const ranked = [...list]
-            .map((t: any) => ({
+            .map((t) => ({
               t,
               score: scoreTrackSimilarity(
                 String(t.trackName || ''),
@@ -1414,13 +1447,13 @@ export async function resolveSongLinkOrQuery(params: {
             ? data.metadata.creator[0]
             : data?.metadata?.creator || '';
           const files = Array.isArray(data?.files) ? data.files : [];
-          const audioFile = files.find(
-            (f: any) =>
+          const audioFile = (files as ArchiveFileItem[]).find(
+            (f) =>
               typeof f?.name === 'string' &&
               /\.(mp3|ogg|flac|wav|m4a)$/i.test(f.name) &&
               (!f.size || Number(f.size) < MAX_AUDIO_PROXY_BYTES)
           );
-          if (audioFile) {
+          if (audioFile?.name) {
             directAudioUrl = `https://archive.org/download/${encodeURIComponent(idMatch[1])}/${encodeURIComponent(audioFile.name)}`;
           }
         }
@@ -1455,7 +1488,7 @@ export async function resolveSongLinkOrQuery(params: {
     try {
       const oData = JSON.parse(odesliRes.text);
       const entities = oData?.entitiesByUniqueId || {};
-      const allEntities = Object.values(entities) as Array<any>;
+      const allEntities = Object.values(entities) as OdesliEntity[];
       const preferred =
         allEntities.find((e) => e.apiProvider === 'spotify') ||
         allEntities.find((e) => e.apiProvider === 'itunes') ||

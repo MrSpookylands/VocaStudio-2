@@ -331,12 +331,12 @@ export function buildSynthesizerVJson(project: ArrangementProject): string {
   const svEnSpec = getPhoneticTargetSpec(
     'synthesizer-v',
     resolveVoicebank('synthesizer-v', 'sv-solaria'),
-    'diffsinger'
+    'continuous'
   );
   const svJpSpec = getPhoneticTargetSpec(
     'synthesizer-v',
     resolveVoicebank('synthesizer-v', 'sv-mai'),
-    'diffsinger'
+    'continuous'
   );
 
   const normalizedNotes: VocalNote[] = project.notes.flatMap((n) => {
@@ -641,14 +641,14 @@ export function buildOpenUtauUstxYaml(project: ArrangementProject): string {
     project.timeSignature
   );
   const sourceVb = resolveVoicebank(project.engine, project.voicebankId);
-  const mode = project.openUtauMode || 'diffsinger';
+  const mode = project.openUtauMode || 'continuous';
 
   const effectiveVb =
     project.engine === 'openutau'
       ? sourceVb
       : resolveVoicebank(
           'openutau',
-          mode === 'vcv' ? 'ou-teto' : 'ou-diffsinger'
+          mode === 'vcv' ? 'ou-teto' : 'ou-continuous'
         );
   const ouSpec = getPhoneticTargetSpec('openutau', effectiveVb, mode);
 
@@ -968,7 +968,7 @@ export function buildVsqxXml(project: ArrangementProject): string {
   const spec = getPhoneticTargetSpec(
     effectiveEngine,
     effectiveVb,
-    project.openUtauMode || 'diffsinger'
+    project.openUtauMode || 'continuous'
   );
 
   const normalizedNotes: VocalNote[] = !isVsqNativeEngine

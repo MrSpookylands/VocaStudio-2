@@ -368,8 +368,8 @@ export function LyricConfigRail({
                       : 'text-[#94A3B8] hover:text-[#F1F5F9]'
                   }`}
                 >
-                  {m.id === 'diffsinger'
-                    ? 'DiffSinger'
+                  {m.id === 'continuous'
+                    ? 'Continuous'
                     : m.id === 'vcv'
                     ? 'VCV/CV'
                     : 'ARPAsing'}

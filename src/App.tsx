@@ -1,16 +1,17 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AlertCircle, CheckCircle2, X } from 'lucide-react';
-import type {
-  ArrangementProject,
-  BreathRule,
-  LanguageMode,
-  MelodyContour,
-  OpenUtauMode,
-  RhythmicDensity,
-  SynthEngine,
-  TimeSignature,
-  VocalNote,
-  VocalStyle,
+import {
+  normalizeOpenUtauMode,
+  type ArrangementProject,
+  type BreathRule,
+  type LanguageMode,
+  type MelodyContour,
+  type OpenUtauMode,
+  type RhythmicDensity,
+  type SynthEngine,
+  type TimeSignature,
+  type VocalNote,
+  type VocalStyle,
 } from './types/studio';
 import { STUDIO_PRESETS } from './data/presets';
 import {
@@ -70,7 +71,7 @@ function loadInitialProject(): ArrangementProject {
       const parsed = JSON.parse(saved) as ArrangementProject;
       if (parsed && Array.isArray(parsed.notes) && parsed.notes.length > 0) {
         const vb = resolveVoicebank(parsed.engine, parsed.voicebankId);
-        const openUtauMode = parsed.openUtauMode || 'diffsinger';
+        const openUtauMode = normalizeOpenUtauMode(parsed.openUtauMode);
         let notes = parsed.notes;
 
         if (
@@ -110,7 +111,7 @@ function loadInitialProject(): ArrangementProject {
   return {
     ...STUDIO_PRESETS[0],
     voicebankId: resolveVoicebank(STUDIO_PRESETS[0].engine).id,
-    openUtauMode: 'diffsinger',
+    openUtauMode: 'continuous',
     melodyContour: 'arch',
     rhythmicDensity: 'balanced',
     breathRule: 'line-break',
@@ -401,7 +402,7 @@ export default function App() {
     commitProject(() => ({
       ...found,
       voicebankId: found.voicebankId || resolveVoicebank(found.engine).id,
-      openUtauMode: found.openUtauMode || 'diffsinger',
+      openUtauMode: normalizeOpenUtauMode(found.openUtauMode),
     }));
     setActivePresetId(found.id);
     setActiveLaneKey(found.lanes[0]?.paramKey || '');
@@ -416,7 +417,7 @@ export default function App() {
     (loaded: ArrangementProject, filePath?: string | null, fileName?: string) => {
       handleStopAudio();
       const vb = resolveVoicebank(loaded.engine, loaded.voicebankId);
-      const openUtauMode = loaded.openUtauMode || 'diffsinger';
+      const openUtauMode = normalizeOpenUtauMode(loaded.openUtauMode);
       const normalized: ArrangementProject = {
         ...loaded,
         voicebankId: vb.id,
@@ -459,7 +460,7 @@ export default function App() {
       id: `new-${Date.now()}`,
       title: 'Untitled Vocal Arrangement',
       voicebankId: resolveVoicebank(base.engine).id,
-      openUtauMode: 'diffsinger',
+      openUtauMode: 'continuous',
       melodyContour: 'arch',
       rhythmicDensity: 'balanced',
       breathRule: 'line-break',
@@ -627,7 +628,7 @@ export default function App() {
 
   const handleSelectEngine = (newEngine: SynthEngine) => {
     if (newEngine === project.engine) return;
-    const mode = project.openUtauMode || 'diffsinger';
+    const mode = normalizeOpenUtauMode(project.openUtauMode);
     const defaultVb = resolveVoicebank(newEngine);
     const result = applyTargetAdaptation(newEngine, defaultVb.id, mode);
     showToast(
@@ -641,7 +642,7 @@ export default function App() {
     const result = applyTargetAdaptation(
       project.engine,
       vb.id,
-      project.openUtauMode || 'diffsinger'
+      normalizeOpenUtauMode(project.openUtauMode)
     );
     showToast(
       result.foldedCount > 0
@@ -662,7 +663,7 @@ export default function App() {
           ? 'Classic VCV'
           : mode === 'arpasing'
           ? 'ARPAsing EN'
-          : 'DiffSinger AI';
+          : 'Continuous Curves';
       showToast(
         `Adapted ${result.noteCount} blocks for OpenUTAU ${modeLabel}`
       );
@@ -694,7 +695,7 @@ export default function App() {
         vocalStyle: project.vocalStyle,
         engine: project.engine,
         voicebankId: activeVoicebank.id,
-        openUtauMode: project.openUtauMode || 'diffsinger',
+        openUtauMode: normalizeOpenUtauMode(project.openUtauMode),
         melodyContour: contour,
         rhythmicDensity: density,
         breathRule,
@@ -753,7 +754,7 @@ export default function App() {
           vocalStyle: project.vocalStyle,
           engine: project.engine,
           voicebankId: activeVoicebank.id,
-          openUtauMode: project.openUtauMode || 'diffsinger',
+          openUtauMode: normalizeOpenUtauMode(project.openUtauMode),
           melodyContour: project.melodyContour || 'arch',
           rhythmicDensity: project.rhythmicDensity || 'balanced',
           breathRule: project.breathRule || 'line-break',
@@ -873,7 +874,7 @@ export default function App() {
         vocalStyle: project.vocalStyle,
         engine: project.engine,
         voicebankId: activeVoicebank.id,
-        openUtauMode: project.openUtauMode || 'diffsinger',
+        openUtauMode: normalizeOpenUtauMode(project.openUtauMode),
         melodyContour: project.melodyContour || 'arch',
         rhythmicDensity: project.rhythmicDensity || 'balanced',
         breathRule: project.breathRule || 'line-break',
@@ -939,7 +940,7 @@ export default function App() {
         vocalStyle: project.vocalStyle,
         engine: project.engine,
         voicebankId: activeVoicebank.id,
-        openUtauMode: project.openUtauMode || 'diffsinger',
+        openUtauMode: normalizeOpenUtauMode(project.openUtauMode),
         melodyContour: project.melodyContour || 'arch',
         rhythmicDensity: project.rhythmicDensity || 'balanced',
         breathRule: project.breathRule || 'line-break',
@@ -1004,7 +1005,7 @@ export default function App() {
         vocalStyle: project.vocalStyle,
         engine: project.engine,
         voicebankId: activeVoicebank.id,
-        openUtauMode: project.openUtauMode || 'diffsinger',
+        openUtauMode: normalizeOpenUtauMode(project.openUtauMode),
         melodyContour: project.melodyContour || 'arch',
         rhythmicDensity: project.rhythmicDensity || 'balanced',
         breathRule: project.breathRule || 'line-break',
@@ -1506,7 +1507,7 @@ export default function App() {
           vocalStyle={project.vocalStyle}
           engine={project.engine}
           voicebankId={activeVoicebank.id}
-          openUtauMode={project.openUtauMode || 'diffsinger'}
+          openUtauMode={normalizeOpenUtauMode(project.openUtauMode)}
           melodyContour={project.melodyContour || 'arch'}
           rhythmicDensity={project.rhythmicDensity || 'balanced'}
           breathRule={project.breathRule || 'line-break'}
@@ -1623,7 +1624,7 @@ export default function App() {
           onSelectTab={setActiveTab}
           engine={project.engine}
           activeVoicebank={activeVoicebank}
-          openUtauMode={project.openUtauMode || 'diffsinger'}
+          openUtauMode={normalizeOpenUtauMode(project.openUtauMode)}
           recommendation={project.recommendation}
           selectedNote={selectedNote}
           needsRetune={needsRetune}

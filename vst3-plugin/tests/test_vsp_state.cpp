@@ -18,7 +18,7 @@ int main(int argc, char** argv) {
   orig.timeSignature = "4/4";
   orig.musicalKey = "F# Minor";
   orig.engine = "synthesizer-v";
-  orig.voicebankName = "Solaria AI";
+  orig.voicebankName = "Solaria";
   orig.notes = {
       {"hel", "hh eh l", "en", 0.0, 0.5, 64, 108, false, 24.0, 5.6, 0.35},
       {"lo", "ow", "en", 0.5, 1.0, 67, 100, false, 30.0, 5.8, 0.4},
@@ -79,6 +79,21 @@ int main(int argc, char** argv) {
   assert(sawNoteOn375);
   assert(sawNoteOnWrap0);
   assert(sawNoteOffWrap);
+
+  // 4b. Verify exact loop-boundary NoteOff wrap (start 3.0 + dur 1.0 == loop 4.0)
+  VspArrangement boundaryArr;
+  boundaryArr.bpm = 120.0;
+  boundaryArr.notes = {
+      {"end", "eh n d", "en", 3.0, 1.0, 62, 100, false, 0.0, 5.5, 0.5},
+  };
+  auto boundaryEvents = collectBlockMidiEvents(boundaryArr, 3.5, 4.5, 1000, 0, true, 4.0);
+  bool sawBoundaryOff = false;
+  for (const auto& ev : boundaryEvents) {
+    if (!ev.isNoteOn && ev.pitch == 62 && ev.sampleOffset == 500) {
+      sawBoundaryOff = true;
+    }
+  }
+  assert(sawBoundaryOff);
 
   // 5. Optional cross-language check: pass a TS-exported .vstpreset file path as argv[1]
   if (argc >= 2) {

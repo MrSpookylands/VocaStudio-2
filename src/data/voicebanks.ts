@@ -21,7 +21,7 @@ export const VOICEBANKS_BY_ENGINE: Record<SynthEngine, VoicebankProfile[]> = {
     {
       id: 'sv-teto',
       engine: 'synthesizer-v',
-      name: 'Kasane Teto AI (AHS)',
+      name: 'Kasane Teto (AHS)',
       developer: 'AH-Software / Twindrill',
       language: 'multilingual',
       minMidi: 50, // D3
@@ -31,13 +31,13 @@ export const VOICEBANKS_BY_ENGINE: Record<SynthEngine, VoicebankProfile[]> = {
       officialModes: ['Joyful', 'Cute', 'Power', 'Mellow', 'Low', 'Mini', 'Rock'],
       parameterFocus: 'Vocal Modes (Joyful/Power/Rock/Mellow), Crisp Pre-Attacks',
       promptGuidance:
-        'Kasane Teto AI covers D3–G5 with energetic attack transients. Blend Rock/Power on dynamic choruses, Mellow/Cute on soft phrases, and punchy consonant anticipation (-25ms to -42ms).',
-      exportVoiceName: 'Kasane Teto AI',
+        'Kasane Teto covers D3–G5 with energetic attack transients. Blend Rock/Power on dynamic choruses, Mellow/Cute on soft phrases, and punchy consonant anticipation (-25ms to -42ms).',
+      exportVoiceName: 'Kasane Teto',
     },
     {
       id: 'sv-eleanor',
       engine: 'synthesizer-v',
-      name: 'Eleanor Forte AI (VOLOR)',
+      name: 'Eleanor Forte (VOLOR)',
       developer: 'VOLOR',
       language: 'en',
       minMidi: 48, // C3
@@ -47,8 +47,8 @@ export const VOICEBANKS_BY_ENGINE: Record<SynthEngine, VoicebankProfile[]> = {
       officialModes: ['Melancholic', 'Solid', 'Warm', 'Powerful', 'Dark', 'Clear', 'Tender', 'Bold'],
       parameterFocus: 'Warm/Melancholic Modes, Breathiness & Smooth Legato',
       promptGuidance:
-        'Eleanor Forte AI excels in mid-to-high lyrical English phrasing (C3–E5). Favor smooth legato transitions, Tender/Melancholic breath tails, and avoid pushing far below C3.',
-      exportVoiceName: 'Eleanor Forte AI',
+        'Eleanor Forte excels in mid-to-high lyrical English phrasing (C3–E5). Favor smooth legato transitions, Tender/Melancholic breath tails, and avoid pushing far below C3.',
+      exportVoiceName: 'Eleanor Forte',
     },
     {
       id: 'sv-mai',
@@ -61,7 +61,7 @@ export const VOICEBANKS_BY_ENGINE: Record<SynthEngine, VoicebankProfile[]> = {
       recommendedBpmMin: 70,
       recommendedBpmMax: 160,
       officialModes: ['Emotional', 'Soft', 'Clear'],
-      parameterFocus: 'Loudness Swells, Mouth Opening & Natural AI Vibrato',
+      parameterFocus: 'Loudness Swells, Mouth Opening & Natural Vibrato',
       promptGuidance:
         'Mai thrives on contemporary J-pop phrasing (F3–E5) with clear mora separation, soft scoop-ins (-35c to -65c), and natural Emotional/Soft loudness contour.',
       exportVoiceName: 'Mai',
@@ -85,9 +85,9 @@ export const VOICEBANKS_BY_ENGINE: Record<SynthEngine, VoicebankProfile[]> = {
   ],
   openutau: [
     {
-      id: 'ou-diffsinger',
+      id: 'ou-continuous',
       engine: 'openutau',
-      name: 'DiffSinger Neural Standard',
+      name: 'OpenUTAU Continuous Standard',
       developer: 'OpenUTAU Community',
       language: 'multilingual',
       minMidi: 52, // E3
@@ -95,10 +95,10 @@ export const VOICEBANKS_BY_ENGINE: Record<SynthEngine, VoicebankProfile[]> = {
       recommendedBpmMin: 65,
       recommendedBpmMax: 175,
       officialModes: ['pitd', 'tenc', 'brec', 'genc'],
-      parameterFocus: 'Continuous Neural pitd, tenc, brec & genc Conditioning',
+      parameterFocus: 'Continuous pitd, tenc, brec & genc Expression Curves',
       promptGuidance:
-        'DiffSinger neural banks model smooth continuous variance across E3–G5. Use organic S-curve pitd glides, smooth tenc swells, and avoid jagged step changes.',
-      exportVoiceName: 'DiffSinger Neural',
+        'Continuous curve banks model smooth expression across E3–G5. Use organic S-curve pitd glides, smooth tenc swells, and avoid jagged step changes.',
+      exportVoiceName: 'Continuous Standard',
     },
     {
       id: 'ou-teto',
@@ -169,123 +169,123 @@ export const VOICEBANKS_BY_ENGINE: Record<SynthEngine, VoicebankProfile[]> = {
     {
       id: 'v7-soprano',
       engine: 'vocaloid-7',
-      name: 'V7 Neural Soprano (AI)',
+      name: 'V7 Soprano',
       developer: 'Yamaha',
       language: 'multilingual',
       minMidi: 52, // E3
       maxMidi: 79, // G5
       recommendedBpmMin: 60,
       recommendedBpmMax: 175,
-      officialModes: ['AI Direction', 'Articulation', 'Air', 'Formant'],
-      parameterFocus: 'Adaptive AI Direction, Articulation & Breath/Air Flow',
+      officialModes: ['Direction', 'Articulation', 'Air', 'Formant'],
+      parameterFocus: 'Adaptive Direction, Articulation & Breath/Air Flow',
       promptGuidance:
-        'V7 Neural Soprano targets E3–G5 with expressive AI Direction blooms, adaptive Articulation on rhythmic pickups, and delicate Breath/Air on phrase endings.',
-      exportVoiceName: 'VOCALOID7 Neural Soprano',
-      compId: 'VOCALOID7_SOPRANO_AI',
+        'V7 Soprano targets E3–G5 with expressive Direction blooms, adaptive Articulation on rhythmic pickups, and delicate Breath/Air on phrase endings.',
+      exportVoiceName: 'VOCALOID7 Soprano',
+      compId: 'VOCALOID7_SOPRANO',
     },
     {
       id: 'v7-tenor',
       engine: 'vocaloid-7',
-      name: 'V7 Neural Tenor (AI)',
+      name: 'V7 Tenor',
       developer: 'Yamaha',
       language: 'multilingual',
       minMidi: 48, // C3
       maxMidi: 72, // C5
       recommendedBpmMin: 60,
       recommendedBpmMax: 170,
-      officialModes: ['AI Direction', 'Chest Formant', 'Articulation'],
+      officialModes: ['Direction', 'Chest Formant', 'Articulation'],
       parameterFocus: 'C3–C5 Tenor Tessitura, Formant Weight & DYN Arcs',
       promptGuidance:
-        'V7 Neural Tenor operates best across C3–C5. Emphasize warm chest formant balance, subtle low-note scoops, and strong DYN phrasing into chorus peaks.',
-      exportVoiceName: 'VOCALOID7 Neural Tenor',
-      compId: 'VOCALOID7_TENOR_AI',
+        'V7 Tenor operates best across C3–C5. Emphasize warm chest formant balance, subtle low-note scoops, and strong DYN phrasing into chorus peaks.',
+      exportVoiceName: 'VOCALOID7 Tenor',
+      compId: 'VOCALOID7_TENOR',
     },
   ],
   'vocaloid-6': [
     {
       id: 'v6-haruka',
       engine: 'vocaloid-6',
-      name: 'Haruka (VOCALOID:AI JP)',
+      name: 'Haruka (V6 JP)',
       developer: 'Yamaha',
       language: 'jp',
       minMidi: 53, // F3
       maxMidi: 77, // F5
       recommendedBpmMin: 65,
       recommendedBpmMax: 170,
-      officialModes: ['VOCALOID:AI', 'Direction', 'Air', 'Attack/Release'],
-      parameterFocus: 'AI Direction, Air Shimmer & Bilingual Phrasing',
+      officialModes: ['Direction', 'Air', 'Formant', 'Attack/Release'],
+      parameterFocus: 'Expressive Direction, Air Shimmer & Bilingual Phrasing',
       promptGuidance:
-        'Haruka (VOCALOID:AI) delivers natural female phrasing across F3–F5. Pair Direction +15..+30% with Air 28–42% and subtle 3-semitone PBS pitch curves.',
+        'Haruka delivers natural female phrasing across F3–F5. Pair Direction +15..+30% with Air 28–42% and subtle 3-semitone PBS pitch curves.',
       exportVoiceName: 'Haruka',
-      compId: 'VOCALOID6_HARUKA_AI',
+      compId: 'VOCALOID6_HARUKA',
     },
     {
       id: 'v6-sarah',
       engine: 'vocaloid-6',
-      name: 'Sarah (VOCALOID:AI EN)',
+      name: 'Sarah (V6 EN)',
       developer: 'Yamaha',
       language: 'en',
       minMidi: 52, // E3
       maxMidi: 76, // E5
       recommendedBpmMin: 65,
       recommendedBpmMax: 165,
-      officialModes: ['VOCALOID:AI', 'Direction', 'Air', 'Formant'],
-      parameterFocus: 'English AI Pronunciation, Air & Dynamics Contour',
+      officialModes: ['Direction', 'Air', 'Formant', 'Character'],
+      parameterFocus: 'English Pronunciation, Air & Dynamics Contour',
       promptGuidance:
-        'Sarah (VOCALOID:AI) excels at natural English pop/soul phrasing across E3–E5. Shape smooth legato transitions and automate Direction upward on sustained chorus notes.',
+        'Sarah excels at natural English pop/soul phrasing across E3–E5. Shape smooth legato transitions and automate Direction upward on sustained chorus notes.',
       exportVoiceName: 'Sarah',
-      compId: 'VOCALOID6_SARAH_AI',
+      compId: 'VOCALOID6_SARAH',
     },
     {
       id: 'v6-akito',
       engine: 'vocaloid-6',
-      name: 'Akito (VOCALOID:AI JP Male)',
+      name: 'Akito (V6 JP Male)',
       developer: 'Yamaha',
       language: 'jp',
       minMidi: 48, // C3
       maxMidi: 71, // B4
       recommendedBpmMin: 70,
       recommendedBpmMax: 165,
-      officialModes: ['VOCALOID:AI', 'Direction', 'Character'],
+      officialModes: ['Direction', 'Character', 'Formant'],
       parameterFocus: 'C3–B4 Male Range, Character Edge & Tight Rhythm',
       promptGuidance:
         'Akito handles male J-pop/rock vocals cleanly from C3–B4. Keep high notes below B4, dial Character subtly (+8 to +18%), and use crisp consonant timing.',
       exportVoiceName: 'Akito',
-      compId: 'VOCALOID6_AKITO_AI',
+      compId: 'VOCALOID6_AKITO',
     },
     {
       id: 'v6-allen',
       engine: 'vocaloid-6',
-      name: 'Allen (VOCALOID:AI EN Male)',
+      name: 'Allen (V6 EN Male)',
       developer: 'Yamaha',
       language: 'en',
       minMidi: 48, // C3
       maxMidi: 72, // C5
       recommendedBpmMin: 70,
       recommendedBpmMax: 160,
-      officialModes: ['VOCALOID:AI', 'Direction', 'Air', 'Formant'],
+      officialModes: ['Direction', 'Air', 'Formant'],
       parameterFocus: 'C3–C5 Male Pop Range & Warm Phrase Releases',
       promptGuidance:
         'Allen is tailored for English male contemporary vocals across C3–C5. Use relaxed pre-attacks (-20ms) and gentle Air bloom on phrase endings.',
       exportVoiceName: 'Allen',
-      compId: 'VOCALOID6_ALLEN_AI',
+      compId: 'VOCALOID6_ALLEN',
     },
     {
       id: 'v6-gumi',
       engine: 'vocaloid-6',
-      name: 'GUMI V6 AI (Megpoid)',
+      name: 'GUMI V6 (Megpoid)',
       developer: 'Internet Co.',
       language: 'multilingual',
       minMidi: 53, // F3
       maxMidi: 79, // G5
       recommendedBpmMin: 70,
       recommendedBpmMax: 180,
-      officialModes: ['VOCALOID:AI', 'Direction', 'Formant', 'Character'],
+      officialModes: ['Direction', 'Formant', 'Character'],
       parameterFocus: 'F3–G5 Bright Pop Clarity & Dynamic Overshoots',
       promptGuidance:
-        'GUMI V6 AI shines in bright pop/rock from F3–G5. Use lively pitch overshoots (+15 to +28c) on high accents and strong DYN swells.',
+        'GUMI V6 shines in bright pop/rock from F3–G5. Use lively pitch overshoots (+15 to +28c) on high accents and strong DYN swells.',
       exportVoiceName: 'GUMI_V6',
-      compId: 'VOCALOID6_GUMI_AI',
+      compId: 'VOCALOID6_GUMI',
     },
   ],
   'vocaloid-5': [
@@ -482,7 +482,11 @@ export function resolveVoicebank(
 ): VoicebankProfile {
   const list = VOICEBANKS_BY_ENGINE[engine];
   if (voicebankId) {
-    const matched = list.find((vb) => vb.id === voicebankId);
+    const normalizedId =
+      engine === 'openutau' && voicebankId.endsWith('-diffsinger')
+        ? 'ou-continuous'
+        : voicebankId;
+    const matched = list.find((vb) => vb.id === normalizedId);
     if (matched) return matched;
   }
   return list[0];

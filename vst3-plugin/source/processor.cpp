@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <cstring>
 #include <vector>
 
@@ -77,7 +78,7 @@ Steinberg::tresult PLUGIN_API VocaStudioProcessor::canProcessSampleSize(
 Steinberg::tresult PLUGIN_API VocaStudioProcessor::setBusArrangements(
     Steinberg::Vst::SpeakerArrangement* inputs, Steinberg::int32 numIns,
     Steinberg::Vst::SpeakerArrangement* outputs, Steinberg::int32 numOuts) {
-  if (numIns == 0 && numOuts == 1 &&
+  if (numIns == 0 && numOuts == 1 && outputs &&
       outputs[0] == Steinberg::Vst::SpeakerArr::kStereo) {
     return AudioEffect::setBusArrangements(inputs, numIns, outputs, numOuts);
   }
@@ -284,7 +285,11 @@ Steinberg::tresult PLUGIN_API VocaStudioProcessor::process(
         slot->vibPhase = 0.0;
       } else {
         for (auto& v : voices_) {
-          if (v.active && (v.noteId == ev.noteId || v.midiPitch == ev.pitch)) {
+          if (!v.active) continue;
+          const bool match = (ev.noteId >= 0 && v.noteId >= 0)
+              ? (v.noteId == ev.noteId)
+              : (v.midiPitch == ev.pitch);
+          if (match) {
             v.active = false;
           }
         }
@@ -297,7 +302,8 @@ Steinberg::tresult PLUGIN_API VocaStudioProcessor::process(
 
   wasPlaying_ = isPlaying;
 
-  if (data.numOutputs > 0 && data.outputs[0].numChannels >= 2) {
+  if (data.numOutputs > 0 && data.outputs && data.outputs[0].channelBuffers32 &&
+      data.outputs[0].numChannels >= 2) {
     float* outL = data.outputs[0].channelBuffers32[0];
     float* outR = data.outputs[0].channelBuffers32[1];
     renderAudio(outL, outR, data.numSamples);

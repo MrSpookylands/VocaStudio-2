@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(VocaStudioVST3 VERSION 1.7.3 LANGUAGES C CXX)
+project(VocaStudioVST3 VERSION 1.7.7 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -33,10 +33,12 @@ if(VOCASTUDIO_BUILD_PLUGIN)
       GIT_REPOSITORY https://github.com/steinbergmedia/vst3sdk.git
       GIT_TAG v3.7.12_build_20
       GIT_SHALLOW TRUE
-      GIT_SUBMODULES "base;pluginterfaces;public.sdk"
+      GIT_SUBMODULES "base;cmake;pluginterfaces;public.sdk"
     )
     FetchContent_MakeAvailable(vst3sdk)
   endif()
+
+  smtg_enable_vst3_sdk()
 
   smtg_add_vst3plugin(VocaStudio
     source/version.h
@@ -57,10 +59,7 @@ if(VOCASTUDIO_BUILD_PLUGIN)
   smtg_target_configure_version_file(VocaStudio)
 
   if(SMTG_WIN)
-    smtg_target_set_bundle(VocaStudio
-      BUNDLE_IDENTIFIER com.vocastudio.vst3
-      COMPANY_NAME "VocaStudio"
-    )
+    target_compile_definitions(VocaStudio PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
     target_sources(VocaStudio PRIVATE
       resource/win32resource.rc
     )

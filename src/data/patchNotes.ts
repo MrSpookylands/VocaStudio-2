@@ -2,6 +2,21 @@ import type { PatchNoteEntry } from '../types/studio';
 
 export const PATCH_NOTES: PatchNoteEntry[] = [
   {
+    version: '1.7.7',
+    date: 'Dec 20, 2026',
+    title: 'Pure-DSP Cleanup, VST3 GitHub Actions Build Fix & Stability Sweep',
+    summary:
+      'Removed all remaining AI and neural terminology from the active app and voicebank catalog (preserving Synthesizer V vocal modes and historical patch notes), fixed the C++/CMake errors breaking GitHub Actions VST3 builds, and resolved playback, plugin voice, loop-boundary, and typing bugs.',
+    changes: [
+      'Removed AI, neural, and legacy model references across UI copy, voicebank labels, synth parameter descriptions, tests, and config comments — keeping all Synthesizer V official vocal modes and historical patch notes intact.',
+      'Renamed the OpenUTAU continuous-curve mode to Continuous Curves with automatic backward-compatible migration for existing .vsp files and saved browser arrangements.',
+      'Fixed the native VocaStudio.vst3 C++ build on GitHub Actions by moving Steinberg SDK header includes out of the VocaStudio namespace to global scope, adding the missing cmake SDK submodule, calling smtg_enable_vst3_sdk(), adding explicit standard/SDK headers, adding Windows NOMINMAX/WIN32_LEAN_AND_MEAN guards, and restricting macOS bundle setup to macOS.',
+      'Fixed VST3 runtime edge cases: overlapping same-pitch notes now release by noteId first, notes ending right on the loop boundary wrap their NoteOff cleanly to beat 0, and host bus/output pointers are null-guarded.',
+      'Hardened audio transport playback with play-token guards in both the lookahead scheduler and animation loop to prevent duplicate scheduling during rapid stop/restart clicks.',
+      'Added an explicit favicon link in index.html, replaced loose untyped responses in the shared song-link resolver with strict TypeScript interfaces, and bumped release/plugin version metadata to 1.7.7.',
+    ],
+  },
+  {
     version: '1.7.6',
     date: 'Dec 19, 2026',
     title: 'Visible Windows Updater Helper, Startup Handshake & Update Log Diagnostics',

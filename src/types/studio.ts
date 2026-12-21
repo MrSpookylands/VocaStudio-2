@@ -7,7 +7,14 @@ export type SynthEngine =
   | 'vocaloid-4'
   | 'piapro-studio';
 
-export type OpenUtauMode = 'diffsinger' | 'vcv' | 'arpasing';
+export type OpenUtauMode = 'continuous' | 'vcv' | 'arpasing';
+
+export function normalizeOpenUtauMode(value?: string | null): OpenUtauMode {
+  if (value === 'vcv' || value === 'arpasing' || value === 'continuous') {
+    return value;
+  }
+  return 'continuous';
+}
 
 export type LanguageMode = 'auto' | 'en' | 'jp' | 'mixed';
 

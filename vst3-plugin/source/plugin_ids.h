@@ -2,6 +2,10 @@
 
 #include <cstdint>
 
+#ifdef VOCASTUDIO_WITH_VST3_SDK
+#include "pluginterfaces/base/funknown.h"
+#endif
+
 namespace VocaStudio {
 
 // Must match shared/vst3Constants.ts byte-for-byte.
@@ -34,10 +38,9 @@ constexpr double kMinBars = 1.0;
 constexpr double kMaxBars = 64.0;
 
 #ifdef VOCASTUDIO_WITH_VST3_SDK
-#include "pluginterfaces/base/funknown.h"
-static const Steinberg::FUID kVocaStudioProcessorUID(
+inline const Steinberg::FUID kVocaStudioProcessorUID(
     0x564F4341, 0x53545544, 0x494F5052, 0x4F433031);
-static const Steinberg::FUID kVocaStudioControllerUID(
+inline const Steinberg::FUID kVocaStudioControllerUID(
     0x564F4341, 0x53545544, 0x494F4354, 0x524C3031);
 #endif
 

@@ -332,7 +332,7 @@ export function SongImportPanel({
             Song Link & Audio Import
           </h2>
           <span className="text-[10px] font-mono text-[#38BDF8] uppercase tracking-wider">
-            Zero-AI DSP
+            Local DSP
           </span>
         </div>
         <p className="text-xs text-[#94A3B8] leading-relaxed">
@@ -651,7 +651,7 @@ export function SongImportPanel({
         </button>
 
         <p className="text-[10px] text-[#64748B] leading-snug">
-          Outputs adapt cleanly to {SYNTH_PROFILES[engine].name} ({activeVoicebank.name}) phonemes and curves with zero AI calls.
+          Outputs adapt cleanly to {SYNTH_PROFILES[engine].name} ({activeVoicebank.name}) phonemes and curves 100% locally offline.
         </p>
       </div>
 

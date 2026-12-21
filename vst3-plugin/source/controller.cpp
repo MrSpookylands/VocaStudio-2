@@ -5,6 +5,7 @@
 #include "pluginterfaces/base/ibstream.h"
 
 #include <algorithm>
+#include <cstdint>
 #include <vector>
 
 namespace VocaStudio {

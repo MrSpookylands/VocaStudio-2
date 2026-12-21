@@ -157,7 +157,7 @@ export class VocalPreviewEngine {
     let nextClickBeat = Math.ceil(startOffsetBeat);
 
     const scheduleWindow = () => {
-      if (!this.isPlaying) return;
+      if (!this.isPlaying || myToken !== this.playToken) return;
       const horizonTime = ctx.currentTime + lookaheadSec;
 
       while (true) {
@@ -224,7 +224,7 @@ export class VocalPreviewEngine {
     this.schedulerId = window.setInterval(scheduleWindow, this.ecoMode ? 45 : 32);
 
     const tick = () => {
-      if (!this.isPlaying) return;
+      if (!this.isPlaying || myToken !== this.playToken) return;
       const elapsedSec = ctx.currentTime - passAnchorAudioTime;
       const beatInPass = passAnchorBeat + elapsedSec / secPerBeat;
 

@@ -35,9 +35,9 @@ export const OPENUTAU_MODES: Array<{
   description: string;
 }> = [
   {
-    id: 'diffsinger',
-    label: 'DiffSinger AI',
-    description: 'Continuous neural pitd, tenc, brec & genc conditioning curves.',
+    id: 'continuous',
+    label: 'Continuous Curves',
+    description: 'Continuous pitd, tenc, brec & genc expression conditioning curves.',
   },
   {
     id: 'vcv',
@@ -57,11 +57,11 @@ export const SYNTH_PROFILES: Record<SynthEngine, SynthEngineProfile> = {
     name: 'Synthesizer V',
     shortName: 'Synth V',
     developer: 'Dreamtonics',
-    paradigm: 'AI Pitch & Formant Modeling',
+    paradigm: 'Expressive Pitch & Formant Modeling',
     nativeExportExt: '.svp',
     nativeExportLabel: 'Synthesizer V (.svp)',
     tuningPhilosophy:
-      'Relies on neural pitch generation (Sing / Rap mode) and expressive Vocal Modes. Focus on subtle Pitch Deviation micro-corrections, Loudness shaping, Tension, Tone Shift, and Mouth Opening rather than drawing every transition manually.',
+      'Focuses on expressive pitch contours (Sing / Rap mode) and official Vocal Modes. Emphasize subtle Pitch Deviation micro-corrections, Loudness shaping, Tension, Tone Shift, and Mouth Opening rather than drawing every transition manually.',
     keyParametersSummary: [
       'Pitch Deviation (cents)',
       'Loudness (dB)',
@@ -79,7 +79,7 @@ export const SYNTH_PROFILES: Record<SynthEngine, SynthEngineProfile> = {
         max: 400,
         defaultValue: 0,
         description:
-          'Fine-tunes AI-generated pitch in cents for scoop-ins, overshoots, and tail drops.',
+          'Fine-tunes expressive pitch in cents for scoop-ins, overshoots, and tail drops.',
       },
       {
         paramKey: 'loudness',
@@ -138,11 +138,11 @@ export const SYNTH_PROFILES: Record<SynthEngine, SynthEngineProfile> = {
     name: 'OpenUTAU',
     shortName: 'OpenUTAU',
     developer: 'OpenUTAU Project',
-    paradigm: 'DiffSinger / VCV / ARPAsing',
+    paradigm: 'Continuous / VCV / ARPAsing',
     nativeExportExt: '.ustx',
     nativeExportLabel: 'OpenUTAU Project (.ustx)',
     tuningPhilosophy:
-      'Versatile open-source workstation supporting neural DiffSinger curves (pitd, tenc, brec, genc), Japanese VCV oto.ini consonant velocity (vel), and English ARPAsing CVC transitions.',
+      'Versatile open-source workstation supporting continuous expression curves (pitd, tenc, brec, genc), Japanese VCV oto.ini consonant velocity (vel), and English ARPAsing CVC transitions.',
     keyParametersSummary: [
       'pitd (Pitch Deviation)',
       'dyn (Dynamics)',
@@ -160,7 +160,7 @@ export const SYNTH_PROFILES: Record<SynthEngine, SynthEngineProfile> = {
         max: 500,
         defaultValue: 0,
         description:
-          'Continuous pitch deviation curve used across DiffSinger, VCV, and ARPAsing phonemizers.',
+          'Continuous pitch deviation curve used across Continuous, VCV, and ARPAsing phonemizers.',
       },
       {
         paramKey: 'dyn',
@@ -190,7 +190,7 @@ export const SYNTH_PROFILES: Record<SynthEngine, SynthEngineProfile> = {
         max: 100,
         defaultValue: 0,
         description:
-          'DiffSinger neural tension curve controlling vocal cord strength and chest bite.',
+          'Continuous tension curve controlling vocal cord strength and chest bite.',
       },
       {
         paramKey: 'brec',
@@ -200,7 +200,7 @@ export const SYNTH_PROFILES: Record<SynthEngine, SynthEngineProfile> = {
         max: 100,
         defaultValue: 0,
         description:
-          'Controls air/aspiration (maps to B flag in classic resamplers and brec in DiffSinger).',
+          'Controls air/aspiration (maps to B flag in classic resamplers and brec in Continuous mode).',
       },
       {
         paramKey: 'genc',
@@ -210,7 +210,7 @@ export const SYNTH_PROFILES: Record<SynthEngine, SynthEngineProfile> = {
         max: 100,
         defaultValue: 0,
         description:
-          'Continuous formant gender shift (maps to g flag in VCV/ARPAsing or genc in DiffSinger).',
+          'Continuous formant gender shift (maps to g flag in VCV/ARPAsing or genc in Continuous mode).',
       },
     ],
   },
@@ -219,15 +219,15 @@ export const SYNTH_PROFILES: Record<SynthEngine, SynthEngineProfile> = {
     name: 'Vocaloid 7',
     shortName: 'Vocaloid 7',
     developer: 'Yamaha',
-    paradigm: 'Next-Gen Neural AI Vocaloid',
+    paradigm: 'Next-Gen Expressive Vocaloid',
     nativeExportExt: '.vpr',
     nativeExportLabel: 'Vocaloid 7 (.vpr)',
     tuningPhilosophy:
-      'Next-generation neural Vocaloid preset targeting micro-articulated phrasing, fine AI Direction contour, natural Breath/Air flow, and smooth cross-register formant tracking.',
+      'Next-generation expressive Vocaloid preset targeting micro-articulated phrasing, fine Direction contour, natural Breath/Air flow, and smooth cross-register formant tracking.',
     keyParametersSummary: [
       'Dynamics (DYN)',
       'Pitch Bend (PIT)',
-      'AI Direction (%)',
+      'Direction (%)',
       'Breath / Air (%)',
       'Articulation (%)',
       'Formant (%)',
@@ -241,7 +241,7 @@ export const SYNTH_PROFILES: Record<SynthEngine, SynthEngineProfile> = {
         max: 127,
         defaultValue: 68,
         description:
-          'Primary neural intensity & dynamic swell envelope across phrases.',
+          'Primary intensity & dynamic swell envelope across phrases.',
       },
       {
         paramKey: 'pitchBend',
@@ -255,13 +255,13 @@ export const SYNTH_PROFILES: Record<SynthEngine, SynthEngineProfile> = {
       },
       {
         paramKey: 'direction',
-        label: 'AI Direction',
+        label: 'Direction',
         unit: '%',
         min: -100,
         max: 100,
         defaultValue: 20,
         description:
-          'Steers next-gen neural emotional projection and melodic phrasing emphasis.',
+          'Steers expressive emotional projection and melodic phrasing emphasis.',
       },
       {
         paramKey: 'air',
@@ -300,11 +300,11 @@ export const SYNTH_PROFILES: Record<SynthEngine, SynthEngineProfile> = {
     name: 'Vocaloid 6',
     shortName: 'Vocaloid 6',
     developer: 'Yamaha',
-    paradigm: 'VOCALOID:AI Neural Engine',
+    paradigm: 'Vocaloid 6 Expressive Engine',
     nativeExportExt: '.vpr',
     nativeExportLabel: 'Vocaloid 6 (.vpr)',
     tuningPhilosophy:
-      'Built on the VOCALOID:AI engine with native multilingual phrasing. Shape performance character with AI Direction, Attack/Release accents, Air, and Formant alongside Dynamics and Pitch Bend.',
+      'Built for multilingual Vocaloid 6 phrasing. Shape performance character with Direction, Attack/Release accents, Air, and Formant alongside Dynamics and Pitch Bend.',
     keyParametersSummary: [
       'Dynamics (DYN)',
       'Pitch Bend (PIT)',
@@ -322,7 +322,7 @@ export const SYNTH_PROFILES: Record<SynthEngine, SynthEngineProfile> = {
         max: 127,
         defaultValue: 64,
         description:
-          'Drives overall vocal projection and neural timbre intensity across phrases.',
+          'Drives overall vocal projection and expressive timbre intensity across phrases.',
       },
       {
         paramKey: 'pitchBend',
@@ -342,7 +342,7 @@ export const SYNTH_PROFILES: Record<SynthEngine, SynthEngineProfile> = {
         max: 100,
         defaultValue: 15,
         description:
-          'Controls VOCALOID:AI expressive phrasing intensity from understated to dramatic.',
+          'Controls expressive phrasing intensity from understated to dramatic.',
       },
       {
         paramKey: 'air',
@@ -731,25 +731,25 @@ export function buildDefaultLanesForEngine(
 export function buildFallbackRecommendation(
   engine: SynthEngine,
   style: VocalStyle,
-  openUtauMode: OpenUtauMode = 'diffsinger'
+  openUtauMode: OpenUtauMode = 'continuous'
 ): TuningRecommendation {
   if (engine === 'synthesizer-v') {
     return {
       engine,
       voicebankArchetype:
         style === 'intimate-ballad'
-          ? 'AI Ballad / Soft Register (e.g., Solaria / Eleanor Forte AI)'
-          : 'AI Contemporary Pop / Expressive (e.g., Mai / Kevin / Hayden)',
+          ? 'Ballad / Soft Register (e.g., Solaria / Eleanor Forte)'
+          : 'Contemporary Pop / Expressive (e.g., Mai / Kevin / Hayden)',
       summary:
-        'Keep AI Pitch Generation active and apply subtle Pitch Deviation scoops (-35c to -80c) on phrase openers while automating Loudness and Tension for dynamic bloom.',
+        'Keep Sing Mode pitch contours active and apply subtle Pitch Deviation scoops (-35c to -80c) on phrase openers while automating Loudness and Tension for dynamic bloom.',
       globalSettings: [
         {
           parameter: 'Pitch Mode / Retakes',
-          code: 'SING / AI',
+          code: 'SING',
           recommendedValue:
             style === 'rhythmic-rap' ? 'Rap Mode (Tight)' : 'Sing Mode (Expressive)',
           range: 'Sing / Rap / Manual',
-          rationale: 'Preserves natural AI micro-intonation without robotic step snapping.',
+          rationale: 'Preserves natural micro-intonation without robotic step snapping.',
         },
         {
           parameter: 'Tension',
@@ -783,16 +783,16 @@ export function buildFallbackRecommendation(
       ],
       phrasingTips: [
         'Leave consonant pre-attacks 25–45ms ahead of the downbeat so vowels lock cleanly onto the beat.',
-        'Use Pitch Deviation only at note attacks and phrase tails rather than overwriting AI vibrato mid-note.',
-        'Insert explicit breath markers (br) between 2-bar clauses to let the AI engine reset phrasing energy.',
+        'Use Pitch Deviation only at note attacks and phrase tails rather than overwriting natural vibrato mid-note.',
+        'Insert explicit breath markers (br) between 2-bar clauses to let the phrasing engine reset energy.',
       ],
     };
   }
 
   if (engine === 'openutau') {
     const modeLabel =
-      openUtauMode === 'diffsinger'
-        ? 'DiffSinger Neural (continuous curves)'
+      openUtauMode === 'continuous'
+        ? 'Continuous Expression Curves (pitd / tenc / brec / genc)'
         : openUtauMode === 'vcv'
         ? 'Classic Japanese VCV (oto.ini + Moresampler/Worldline)'
         : 'English ARPAsing (CVC phonetic alignment)';
@@ -801,8 +801,8 @@ export function buildFallbackRecommendation(
       engine,
       voicebankArchetype: modeLabel,
       summary:
-        openUtauMode === 'diffsinger'
-          ? 'Feed continuous pitd, tenc, brec, and genc curves directly to the DiffSinger variance predictor while keeping note boundaries cleanly connected.'
+        openUtauMode === 'continuous'
+          ? 'Feed continuous pitd, tenc, brec, and genc curves directly into your OpenUTAU renderer while keeping note boundaries cleanly connected.'
           : openUtauMode === 'vcv'
           ? 'Align Japanese moras with VCV vowel connections, shape pitch transitions with pitd, and tune vel per consonant so pre-utterance overlaps stay in the pocket.'
           : 'Use ARPAsing CVC segmentation with elevated vel on fast English consonant clusters and smooth pitd ramps across diphthongs.',
@@ -811,12 +811,12 @@ export function buildFallbackRecommendation(
           parameter: 'Phonemizer / Renderer',
           code: 'PHONEMIZER',
           recommendedValue:
-            openUtauMode === 'diffsinger'
-              ? 'DiffSinger'
+            openUtauMode === 'continuous'
+              ? 'Continuous'
               : openUtauMode === 'vcv'
               ? 'JA VCV'
               : 'EN ARPAsing',
-          range: 'DiffSinger / VCV / ARPAsing',
+          range: 'Continuous / VCV / ARPAsing',
           rationale: 'Matches syllable/mora tokenization to your installed OpenUTAU voicebank.',
         },
         {
@@ -832,7 +832,7 @@ export function buildFallbackRecommendation(
           code: 'tenc',
           recommendedValue: style === 'crisp-rock' ? '+28' : style === 'intimate-ballad' ? '-16' : '+10',
           range: '-100 to +100',
-          rationale: 'Shapes DiffSinger vocal fold strength and chest/head timbre balance.',
+          rationale: 'Shapes vocal fold strength and chest/head timbre balance.',
         },
         {
           parameter: 'Breathiness Curve / Flag',
@@ -854,7 +854,7 @@ export function buildFallbackRecommendation(
           ? 'Prefix connected Japanese vowels with [- a] or [a ka] VCV aliases inside OpenUTAU when exporting.'
           : openUtauMode === 'arpasing'
           ? 'Keep vel slightly above 110 on multi-consonant English pickups so clusters do not drag behind the beat.'
-          : 'Draw smooth S-curve ramps in pitd at phrase starts and let DiffSinger variance handle natural micro-vibrato.',
+          : 'Draw smooth S-curve ramps in pitd at phrase starts for natural micro-vibrato flow.',
         'Use dyn swells (85 -> 118 -> 92) across sustained notes to avoid flat amplitude.',
         'Insert short breath notes (br) at clause boundaries so the phonemizer resets cleanly.',
       ],
@@ -864,17 +864,17 @@ export function buildFallbackRecommendation(
   if (engine === 'vocaloid-7') {
     return {
       engine,
-      voicebankArchetype: 'Next-Gen Neural AI Vocaloid (Multilingual Expressive)',
+      voicebankArchetype: 'Next-Gen Expressive Vocaloid (Multilingual)',
       summary:
-        'Use AI Direction and Articulation for adaptive phrase contour, automate Breath/Air on soft transitions, and apply minimal PIT scoops (-40c to -90c) on emotional openers.',
+        'Use Direction and Articulation for adaptive phrase contour, automate Breath/Air on soft transitions, and apply minimal PIT scoops (-40c to -90c) on emotional openers.',
       globalSettings: [
         {
-          parameter: 'AI Direction',
+          parameter: 'Direction',
           code: 'DIRECTION',
           recommendedValue:
             style === 'crisp-rock' ? '+38%' : style === 'intimate-ballad' ? '-12%' : '+22%',
           range: '-100% to +100%',
-          rationale: 'Controls next-gen neural emotional inflection across melodic peaks.',
+          rationale: 'Controls expressive emotional inflection across melodic peaks.',
         },
         {
           parameter: 'Articulation',
@@ -895,7 +895,7 @@ export function buildFallbackRecommendation(
           code: 'PBS',
           recommendedValue: '3 st',
           range: '1 to 24 semitones',
-          rationale: 'Provides smooth high-resolution pitch bends when overriding neural glides.',
+          rationale: 'Provides smooth high-resolution pitch bends when shaping vocal glides.',
         },
         {
           parameter: 'Formant',
@@ -916,17 +916,17 @@ export function buildFallbackRecommendation(
   if (engine === 'vocaloid-6') {
     return {
       engine,
-      voicebankArchetype: 'VOCALOID:AI Bilingual (e.g., Haruka / Allen / Po-uta / GUMI V6)',
+      voicebankArchetype: 'Vocaloid 6 Bilingual (e.g., Haruka / Allen / Po-uta / GUMI V6)',
       summary:
-        'Leverage VOCALOID:AI Direction and Air parameters to drive phrasing contour, keeping Pitch Bend Sensitivity (PBS) at 3 semitones for organic expressive slides.',
+        'Leverage Direction and Air parameters to drive phrasing contour, keeping Pitch Bend Sensitivity (PBS) at 3 semitones for organic expressive slides.',
       globalSettings: [
         {
-          parameter: 'AI Direction',
+          parameter: 'Direction',
           code: 'DIRECTION',
           recommendedValue:
             style === 'crisp-rock' ? '+35%' : style === 'intimate-ballad' ? '-15%' : '+18%',
           range: '-100% to +100%',
-          rationale: 'Steers the neural engine toward stronger or gentler emotional inflection.',
+          rationale: 'Steers the vocal phrasing toward stronger or gentler emotional inflection.',
         },
         {
           parameter: 'Pitch Bend Sensitivity',
@@ -960,7 +960,7 @@ export function buildFallbackRecommendation(
       ],
       phrasingTips: [
         'Automate Dynamics (DYN) upward by +12 to +20 across held quarter/half notes.',
-        'Pair VOCALOID:AI Harmony / Doubling on the final chorus word for natural width.',
+        'Pair Harmony / Doubling on the final chorus word for natural width.',
         'Keep English diphthongs split across two tied notes when sustaining across more than 1.5 beats.',
       ],
     };

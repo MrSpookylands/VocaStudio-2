@@ -677,7 +677,7 @@ std::vector<ScheduledMidiEvent> collectBlockMidiEvents(
           clampInt(note.midiPitch + transposeSemitones, 0, 127));
       const float vel = static_cast<float>(clampInt(note.velocity, 1, 127)) / 127.0f;
 
-      const double offWrapped = loopEnabled && offBeat > safeLoop
+      const double offWrapped = loopEnabled && offBeat >= safeLoop
           ? std::fmod(offBeat, safeLoop)
           : -1.0;
 

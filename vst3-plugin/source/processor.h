@@ -3,7 +3,7 @@
 #include "public.sdk/source/vst/vstaudioeffect.h"
 #include "vsp_state.h"
 
-#include <atomic>
+#include <cstdint>
 #include <mutex>
 
 namespace VocaStudio {

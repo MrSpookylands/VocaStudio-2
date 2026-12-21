@@ -12,7 +12,7 @@ export type PhoneticAlphabet =
   | 'utau-vcv'
   | 'utau-cv'
   | 'utau-arpasing'
-  | 'utau-diffsinger';
+  | 'utau-continuous';
 
 export interface PhoneticTargetSpec {
   engine: SynthEngine;
@@ -40,7 +40,7 @@ export interface AdaptedPhoneticToken {
 export function getPhoneticTargetSpec(
   engine: SynthEngine,
   voicebank: VoicebankProfile,
-  openUtauMode: OpenUtauMode = 'diffsinger'
+  openUtauMode: OpenUtauMode = 'continuous'
 ): PhoneticTargetSpec {
   const minNoteBeats =
     voicebank.id === 'piapro-miku-en' ||
@@ -140,14 +140,14 @@ export function getPhoneticTargetSpec(
       engine,
       voicebank,
       openUtauMode,
-      alphabet: 'utau-diffsinger',
+      alphabet: 'utau-continuous',
       supportsEnglish: voicebank.language !== 'jp',
       supportsJapanese: voicebank.language !== 'en',
       prefersJapaneseOnly: voicebank.language === 'jp',
       prefersEnglishOnly: voicebank.language === 'en',
       minNoteBeats,
       maxNoteBeats,
-      displayLabel: 'DiffSinger EN/JP',
+      displayLabel: 'Continuous EN/JP',
     };
   }
 
@@ -2234,7 +2234,7 @@ function formatJapaneseMoraForSpec(
     };
   }
 
-  if (spec.alphabet === 'utau-cv' || spec.alphabet === 'utau-diffsinger' || spec.alphabet === 'utau-arpasing') {
+  if (spec.alphabet === 'utau-cv' || spec.alphabet === 'utau-continuous' || spec.alphabet === 'utau-arpasing') {
     return {
       lyric: kana,
       phoneme: romaji === 'N' ? 'n' : romaji,

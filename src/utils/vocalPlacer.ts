@@ -295,7 +295,7 @@ export function placeVocalArrangement(options: PlacementOptions): {
     vocalStyle,
     engine,
     voicebankId,
-    openUtauMode = 'diffsinger',
+    openUtauMode = 'continuous',
     melodyContour = 'arch',
     rhythmicDensity = 'balanced',
     breathRule = 'line-break',
