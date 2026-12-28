@@ -1,4 +1,6 @@
 import type { PitchPoint, TimeSignature, VibratoConfig } from '../types/studio';
+import type { VocalIsolationEngine, VocalIsolationMeta } from './vocalSeparator';
+import { runVocalIsolationInWorker } from './vocalSeparatorRunner';
 
 export interface ExtractedPitchNote {
   startBeat: number;
@@ -10,6 +12,48 @@ export interface ExtractedPitchNote {
   pitchPoints: PitchPoint[];
   vibrato: VibratoConfig;
   confidence: number;
+}
+
+export interface PitchSegmentationTuning {
+  /** Bridges short consonant/vibrato dropouts into sustained notes (0–320 ms). */
+  dropoutBridgeMs: number;
+  /** Note stability / split resistance (0 = responsive splits, 100 = smoother sustained holds). */
+  stability: number;
+  /** Minimum kept note length in ms (40–250 ms). */
+  minNoteMs: number;
+  /** Whole-track octave shift (-12, 0, or +12 semitones). */
+  octaveShift: -12 | 0 | 12;
+  /** Optional musical key scale snap (e.g. "C Major"). */
+  snapScaleKey?: string | null;
+}
+
+export const DEFAULT_PITCH_TUNING: PitchSegmentationTuning = {
+  dropoutBridgeMs: 200,
+  stability: 58,
+  minNoteMs: 85,
+  octaveShift: 0,
+  snapScaleKey: null,
+};
+
+export interface CachedPitchAnalysis {
+  analyzedSec: number;
+  hopSec: number;
+  frameCount: number;
+  /** Downsampled waveform envelope peaks in [0..1] for fast canvas rendering. */
+  waveformPeaks: Float32Array;
+  /** Continuous Viterbi-decoded MIDI pitch trace (0 = unvoiced). */
+  midiTrace: Float32Array;
+  /** Per-frame voiced probability [0..1]. */
+  voicedProb: Float32Array;
+  /** Per-frame normalized vocal-band RMS [0..1]. */
+  vocalRms: Float32Array;
+  /** Per-frame harmonic confidence [0..1]. */
+  confidence: Float32Array;
+  detectedBpm: number;
+  detectedTimeSignature: TimeSignature;
+  isStereoMix: boolean;
+  /** Optional original AudioBuffer slice for A/B preview audition. */
+  sourceSampleRate?: number;
 }
 
 export interface PitchTrackingResult {
@@ -24,6 +68,11 @@ export interface PitchTrackingResult {
   longestNoteBeats?: number;
   isStereoMix?: boolean;
   isFlatDrone?: boolean;
+  analysis?: CachedPitchAnalysis;
+  tuning?: PitchSegmentationTuning;
+  isolationMeta?: VocalIsolationMeta;
+  isolatedVocalPcm?: Float32Array;
+  isolatedVocalSampleRate?: number;
 }
 
 export interface PitchTrackingOptions {
@@ -34,10 +83,31 @@ export interface PitchTrackingOptions {
   minNoteDurationSec?: number;
   snapScaleKey?: string | null;
   lowSpecFast?: boolean;
+  tuning?: Partial<PitchSegmentationTuning>;
+  /** Controls built-in vocal separation stage before pYIN tracking. */
+  isolationEngine?: VocalIsolationEngine;
+  /** 0 (gentle) to 100 (aggressive background cut). Default: 68. */
+  isolationStrength?: number;
+  /** Optional pre-separated vocal stem (e.g. from local Desktop Demucs / audio-separator). */
+  preIsolatedStem?: {
+    samples: Float32Array;
+    sampleRate: number;
+    meta: VocalIsolationMeta;
+  };
+  /** When true, skip stereo Mid/Side & heavy pre-filtering because input is already isolated. */
+  skipPreFilter?: boolean;
+  /** Allows instant cancellation of background isolation & pitch analysis. */
+  abortSignal?: AbortSignal;
+  onStage?: (stage: string, pct: number) => void;
   onProgress?: (pct: number) => void;
 }
 
 const TARGET_ANALYSIS_SR = 11025;
+const MIDI_MIN_STATE = 36; // C2 (~65 Hz)
+const MIDI_MAX_STATE = 88; // E6 (~1318 Hz)
+const NUM_PITCH_STATES = MIDI_MAX_STATE - MIDI_MIN_STATE + 1;
+const UNVOICED_STATE = NUM_PITCH_STATES;
+const TOTAL_STATES = NUM_PITCH_STATES + 1;
 
 const KEY_ROOT_OFFSETS: Record<string, number> = {
   C: 0,
@@ -58,17 +128,6 @@ const KEY_ROOT_OFFSETS: Record<string, number> = {
   Bb: 10,
   B: 11,
 };
-
-interface PassConfig {
-  cmndThreshold: number;
-  fallbackMax: number;
-  minClarity: number;
-  minNoteDurationSec: number;
-  rmsPercentileFactor: number;
-  rmsAbsFloor: number;
-  minFormantRatio: number;
-  minFrames: number;
-}
 
 function quantizeMidiToScale(midi: number, musicalKey: string): number {
   const [rootStr = 'C', modeStr = 'Major'] = musicalKey.split(/\s+/);
@@ -103,7 +162,7 @@ function downsampleMono(
   srcRate: number,
   dstRate: number
 ): Float32Array {
-  if (srcRate <= dstRate + 100) return input;
+  if (srcRate <= dstRate + 100) return new Float32Array(input);
   const ratio = srcRate / dstRate;
   const outLen = Math.floor(input.length / ratio);
   const out = new Float32Array(outLen);
@@ -118,6 +177,31 @@ function downsampleMono(
     out[i] = sum / count;
   }
   return out;
+}
+
+function buildWaveformPeaks(samples: Float32Array, targetBuckets = 1600): Float32Array {
+  const len = samples.length;
+  if (len === 0) return new Float32Array(0);
+  const buckets = Math.max(64, Math.min(targetBuckets, len));
+  const peaks = new Float32Array(buckets);
+  const step = len / buckets;
+  let globalMax = 1e-6;
+  for (let b = 0; b < buckets; b++) {
+    const i0 = Math.floor(b * step);
+    const i1 = Math.min(len, Math.max(i0 + 1, Math.floor((b + 1) * step)));
+    let maxAbs = 0;
+    for (let i = i0; i < i1; i++) {
+      const a = Math.abs(samples[i]);
+      if (a > maxAbs) maxAbs = a;
+    }
+    peaks[b] = maxAbs;
+    if (maxAbs > globalMax) globalMax = maxAbs;
+  }
+  const inv = 1 / globalMax;
+  for (let b = 0; b < buckets; b++) {
+    peaks[b] = Math.min(1, peaks[b] * inv);
+  }
+  return peaks;
 }
 
 function applyBiquadInPlace(
@@ -153,7 +237,7 @@ function applyBiquadLowpassInPlace(
   const w0 = (2 * Math.PI * clamped) / sr;
   const cosw = Math.cos(w0);
   const sinw = Math.sin(w0);
-  const alpha = sinw / Math.SQRT2; // Butterworth Q = 1/sqrt(2)
+  const alpha = sinw / Math.SQRT2;
   const a0 = 1 + alpha;
   const b0 = ((1 - cosw) * 0.5) / a0;
   const b1 = (1 - cosw) / a0;
@@ -175,7 +259,7 @@ function applyBiquadHighpassInPlace(
   const w0 = (2 * Math.PI * clamped) / sr;
   const cosw = Math.cos(w0);
   const sinw = Math.sin(w0);
-  const alpha = sinw / Math.SQRT2; // Butterworth Q = 1/sqrt(2)
+  const alpha = sinw / Math.SQRT2;
   const a0 = 1 + alpha;
   const b0 = ((1 + cosw) * 0.5) / a0;
   const b1 = -(1 + cosw) / a0;
@@ -188,16 +272,16 @@ function applyBiquadHighpassInPlace(
 }
 
 /**
- * Two-band Mid/Side center vocal enhancement for stereo commercial previews/mixes:
- * - Uses a steep Butterworth biquad split at 240 Hz to strongly suppress centered kick/bass.
- * - Preserves & isolates center-panned lead vocals in the 240–3400 Hz band against wide stereo pads.
+ * Two-band Mid/Side center vocal enhancement for stereo commercial mixes & 30s previews:
+ * - Steep 2nd-order Butterworth crossover at 240 Hz isolates kick/bass from lead vocal.
+ * - Attenuates wide stereo guitars, synth pads, and reverb tails while keeping center vocals intact.
  * - Leaves mono / acapella stems completely untouched.
  */
 function buildCenterEnhancedVocalMono(
   left: Float32Array,
   right: Float32Array,
   sampleRate: number
-): { vocalMono: Float32Array; isStereoMix: boolean } {
+): { vocalMono: Float32Array; fullBandMono: Float32Array; isStereoMix: boolean } {
   const len = Math.min(left.length, right.length);
   const mid = new Float32Array(len);
   const side = new Float32Array(len);
@@ -216,12 +300,10 @@ function buildCenterEnhancedVocalMono(
   const midRms = Math.sqrt(midEnergySum / Math.max(1, len));
   const sideRms = Math.sqrt(sideEnergySum / Math.max(1, len));
 
-  // Skip side attenuation on mono or near-mono tracks (e.g., acapellas / isolated vocal stems)
   if (sideRms < midRms * 0.08 || midRms < 1e-6) {
-    return { vocalMono: mid, isStereoMix: false };
+    return { vocalMono: new Float32Array(mid), fullBandMono: mid, isStereoMix: false };
   }
 
-  // Split Mid and Side steeply at 240 Hz so kick/bass fundamentals are isolated from the lead vocal band
   const midVocal = new Float32Array(mid);
   applyBiquadHighpassInPlace(midVocal, sampleRate, 240, 2);
   const midLow = new Float32Array(mid);
@@ -230,11 +312,10 @@ function buildCenterEnhancedVocalMono(
   const sideVocal = new Float32Array(side);
   applyBiquadHighpassInPlace(sideVocal, sampleRate, 240, 2);
 
-  // Smooth per-frame Mid-to-Side dominance mask (25ms blocks with linear gain interpolation)
   const blockSize = Math.max(64, Math.floor(sampleRate * 0.025));
   const out = new Float32Array(len);
   let prevVocalGain = 1;
-  let prevLowGain = 0.08;
+  let prevLowGain = 0.06;
 
   for (let start = 0; start < len; start += blockSize) {
     const end = Math.min(len, start + blockSize);
@@ -251,13 +332,10 @@ function buildCenterEnhancedVocalMono(
     const svR = Math.sqrt(svE / count);
     const mlR = Math.sqrt(mlE / count);
 
-    // Vocal band gain favors centered lead voice over wide stereo guitars/pads/reverb
-    const vocalRatio = mvR / Math.max(1e-6, mvR + svR * 1.45);
-    const targetVocalGain = Math.max(0.06, Math.min(1.0, Math.pow(vocalRatio, 1.3) * 1.65));
-
-    // Strongly suppress centered bass/kick during stereo mixes so YIN tracks the melody, not 110 Hz bass
-    const vocalVsBass = mvR / Math.max(1e-6, mvR + mlR * 1.2);
-    const targetLowGain = Math.max(0.0, Math.min(0.14, vocalVsBass * 0.18));
+    const vocalRatio = mvR / Math.max(1e-6, mvR + svR * 1.48);
+    const targetVocalGain = Math.max(0.05, Math.min(1.0, Math.pow(vocalRatio, 1.35) * 1.7));
+    const vocalVsBass = mvR / Math.max(1e-6, mvR + mlR * 1.35);
+    const targetLowGain = Math.max(0.0, Math.min(0.11, vocalVsBass * 0.14));
 
     for (let i = start; i < end; i++) {
       const alpha = (i - start) / count;
@@ -269,29 +347,75 @@ function buildCenterEnhancedVocalMono(
     prevLowGain = targetLowGain;
   }
 
-  return { vocalMono: out, isStereoMix: true };
+  return { vocalMono: out, fullBandMono: mid, isStereoMix: true };
 }
 
 /**
- * Steep Butterworth vocal bandpass:
- * - On stereo mixes, high-passes at 185 Hz (2-pass biquad) to reject centered kick/bass drones
- *   while preserving vocal harmonics (F0 tracks cleanly via harmonics 2..4).
- * - On mono/acapella tracks, uses 95 Hz–3000 Hz so low baritone fundamentals stay full-strength.
+ * Pure-DSP Harmonic/Percussive Transient Suppressor:
+ * Dampens crisp drum/snare/hi-hat transients (short sharp energy spikes vs sustained vocal floor)
+ * without smearing sustained vocal harmonics, giving pYIN much cleaner periodicity on real mixes.
  */
+function suppressPercussiveTransientsInPlace(samples: Float32Array, sr: number): void {
+  const shortWin = Math.max(32, Math.floor(sr * 0.008)); // 8ms burst detector
+  const blockCount = Math.ceil(samples.length / shortWin);
+  if (blockCount < 8) return;
+
+  const rmsArr = new Float32Array(blockCount);
+  for (let b = 0; b < blockCount; b++) {
+    const s0 = b * shortWin;
+    const s1 = Math.min(samples.length, s0 + shortWin);
+    let e = 0;
+    for (let i = s0; i < s1; i++) e += samples[i] * samples[i];
+    rmsArr[b] = Math.sqrt(e / Math.max(1, s1 - s0));
+  }
+
+  // Smooth harmonic floor using local 7-block median approximation (~56ms)
+  const tmp = new Float32Array(7);
+  let prevGain = 1;
+  for (let b = 0; b < blockCount; b++) {
+    let k = 0;
+    for (let d = -3; d <= 3; d++) {
+      const idx = Math.max(0, Math.min(blockCount - 1, b + d));
+      tmp[k++] = rmsArr[idx];
+    }
+    // Partial insertion sort for exact median of 7
+    for (let i = 1; i < 7; i++) {
+      const v = tmp[i];
+      let j = i - 1;
+      while (j >= 0 && tmp[j] > v) {
+        tmp[j + 1] = tmp[j];
+        j--;
+      }
+      tmp[j + 1] = v;
+    }
+    const harmFloor = tmp[3];
+    const currRms = rmsArr[b];
+    // If energy jumps > 2.3x above the sustained local median, gently attenuate the transient spike
+    let targetGain = 1.0;
+    if (currRms > 1e-4 && harmFloor > 1e-5 && currRms > harmFloor * 2.3) {
+      targetGain = Math.max(0.32, Math.min(1.0, (harmFloor * 2.1) / currRms));
+    }
+
+    const s0 = b * shortWin;
+    const s1 = Math.min(samples.length, s0 + shortWin);
+    const len = Math.max(1, s1 - s0);
+    for (let i = s0; i < s1; i++) {
+      const alpha = (i - s0) / len;
+      samples[i] *= prevGain + (targetGain - prevGain) * alpha;
+    }
+    prevGain = targetGain;
+  }
+}
+
 function applyVocalBandpassInPlace(
   samples: Float32Array,
   sr: number,
-  isStereoMix = false
+  isStereoMix: boolean
 ): void {
-  applyBiquadHighpassInPlace(samples, sr, isStereoMix ? 185 : 95, 2);
+  applyBiquadHighpassInPlace(samples, sr, isStereoMix ? 185 : 90, 2);
   applyBiquadLowpassInPlace(samples, sr, 3000, 2);
 }
 
-/**
- * Computes per-frame vocal formant presence ratio on stereo mixes:
- *   centerVocalFormant(380–2800 Hz) / (centerVocalFormant + fullBandBass(70–240 Hz))
- * High during real centered singing; very low during basslines, kick hits, or wide stereo pad intros.
- */
 function computeVocalFormantRatios(
   fullBandMono: Float32Array,
   vocalTargetMono: Float32Array,
@@ -345,15 +469,11 @@ function computeRmsEnvelope(
   return rms;
 }
 
-/**
- * Dual-band onset envelope at ~100 Hz (10ms hop) separating low-band kick/bass transients
- * and mid/high snare/percussion/vocal attacks for accurate tempo detection.
- */
 function computeDualBandOnsetFlux(
   mono: Float32Array,
   sr: number
 ): { flux: Float32Array; frameRateHz: number } {
-  const hopSize = Math.max(32, Math.round(sr * 0.01)); // ~10ms hop (~100 Hz)
+  const hopSize = Math.max(32, Math.round(sr * 0.01));
   const frameSize = Math.max(hopSize * 2, Math.round(sr * 0.025));
   const frameRateHz = sr / hopSize;
   const frameCount = Math.max(0, Math.floor((mono.length - frameSize) / hopSize));
@@ -361,7 +481,6 @@ function computeDualBandOnsetFlux(
     return { flux: new Float32Array(0), frameRateHz };
   }
 
-  // Split mono into low-pass (~250 Hz) and high-pass remainder (kick vs snare/hat/vocal)
   const dt = 1 / sr;
   const lpRc = 1 / (2 * Math.PI * 250);
   const lpAlpha = dt / (lpRc + dt);
@@ -398,7 +517,6 @@ function computeDualBandOnsetFlux(
     prevHigh = cHigh;
   }
 
-  // Local adaptive mean subtraction sharpens periodic drum/note attacks
   const normFlux = new Float32Array(frameCount);
   const winRadius = 8;
   for (let i = 0; i < frameCount; i++) {
@@ -440,11 +558,9 @@ function estimateTempoAndMeterFromAudio(
     return { bpm: 120, timeSignature: '4/4' };
   }
 
-  // Analyze up to 75 seconds from the most energetic section for speed & beat clarity
   const maxFrames = Math.min(flux.length, Math.round(frameRateHz * 75));
-  const slice = flux.length > maxFrames
-    ? flux.subarray(Math.floor((flux.length - maxFrames) * 0.35), Math.floor((flux.length - maxFrames) * 0.35) + maxFrames)
-    : flux;
+  const startOff = flux.length > maxFrames ? Math.floor((flux.length - maxFrames) * 0.35) : 0;
+  const slice = flux.length > maxFrames ? flux.subarray(startOff, startOff + maxFrames) : flux;
 
   const minLag = Math.max(12, Math.floor((60 / 200) * frameRateHz));
   const maxLag = Math.min(slice.length - 16, Math.ceil((60 / 55) * frameRateHz));
@@ -454,7 +570,6 @@ function estimateTempoAndMeterFromAudio(
     corrTable[lag] = normalizedAutocorrAtLag(slice, lag);
   }
 
-  const combScore = new Float32Array(maxLag + 2);
   let bestLag = Math.round((60 / 120) * frameRateHz);
   let bestWeighted = -1;
 
@@ -465,9 +580,6 @@ function estimateTempoAndMeterFromAudio(
     const c3 = lag * 3 < slice.length - 4 ? normalizedAutocorrAtLag(slice, lag * 3) : 0;
     const c4 = lag * 4 < slice.length - 4 ? normalizedAutocorrAtLag(slice, lag * 4) : 0;
     const rawComb = c1 * 0.48 + c2 * 0.28 + c3 * 0.12 + c4 * 0.12;
-    combScore[lag] = rawComb;
-
-    // Gentle octave prior centered around 120 BPM to avoid half-time/double-time errors
     const logDist = Math.log2(candBpm / 120);
     const prior = Math.exp(-(logDist * logDist) / 0.85);
     const weighted = rawComb * prior;
@@ -478,7 +590,6 @@ function estimateTempoAndMeterFromAudio(
     }
   }
 
-  // Refine best lag with parabolic interpolation on raw autocorrelation around bestLag
   let refinedLag = bestLag;
   if (bestLag > minLag && bestLag < maxLag) {
     const s0 = corrTable[bestLag - 1];
@@ -494,34 +605,24 @@ function estimateTempoAndMeterFromAudio(
   }
 
   let exactBpm = (60 * frameRateHz) / Math.max(1, refinedLag);
-
-  // Check if double-time or half-time harmonic is noticeably stronger & closer to musical sweet spot
   const halfLag = refinedLag * 0.5;
   const doubleLag = refinedLag * 2;
   if (exactBpm < 86 && halfLag >= minLag) {
     const cHalf = normalizedAutocorrAtLag(slice, halfLag);
-    const cCurr = corrTable[bestLag];
-    if (cHalf >= cCurr * 0.86) {
+    if (cHalf >= corrTable[bestLag] * 0.86) {
       exactBpm *= 2;
-      refinedLag = halfLag;
     }
   } else if (exactBpm > 168 && doubleLag <= maxLag) {
     const cDouble = normalizedAutocorrAtLag(slice, doubleLag);
-    const cCurr = corrTable[bestLag];
-    if (cDouble >= cCurr * 0.96) {
+    if (cDouble >= corrTable[bestLag] * 0.96) {
       exactBpm *= 0.5;
-      refinedLag = doubleLag;
     }
   }
 
-  // Snap nearly-integer studio BPMs (e.g. 127.93 -> 128) while keeping true decimals (e.g. 113.3)
   let bpm = Math.round(exactBpm * 10) / 10;
-  if (Math.abs(bpm - Math.round(bpm)) <= 0.25) {
-    bpm = Math.round(bpm);
-  }
+  if (Math.abs(bpm - Math.round(bpm)) <= 0.25) bpm = Math.round(bpm);
   bpm = Math.max(55, Math.min(200, bpm));
 
-  // Estimate meter conservatively from bar-level onset periodicity
   const beatLag = (60 / bpm) * frameRateHz;
   let timeSignature: TimeSignature = '4/4';
   if (slice.length >= beatLag * 10) {
@@ -530,7 +631,6 @@ function estimateTempoAndMeterFromAudio(
     const s6 = normalizedAutocorrAtLag(slice, beatLag * 6);
     const subTriplet = normalizedAutocorrAtLag(slice, (beatLag * 2) / 3);
     const subDuple = normalizedAutocorrAtLag(slice, beatLag / 2);
-
     if (subTriplet > subDuple * 1.18 && s6 > s4 * 1.06) {
       timeSignature = '6/8';
     } else if (s3 > s4 * 1.2 && s3 > 0.14) {
@@ -541,771 +641,1011 @@ function estimateTempoAndMeterFromAudio(
   return { bpm, timeSignature };
 }
 
+interface PyinCandidate {
+  midi: number;
+  prob: number;
+  clarity: number;
+}
+
 /**
- * Classic unwindowed YIN frame estimator (de Cheveigné & Kawahara, 2002)
- * using integration window W = frame.length - tauMax for unbiased low-frequency tracking,
- * plus sub-harmonic octave verification to prefer vocal fundamentals over bass bleed.
+ * Multi-candidate Probabilistic YIN (pYIN) frame extractor:
+ * Evaluates all local CMND troughs across the vocal band using a Beta-shaped threshold
+ * prior (inspired by Mauch & Dixon, 2014) so brief dips or harmonic competition do not
+ * force a premature greedy commitment to an octave error or unvoiced zero.
  */
-function computeYinRawCandidate(
+function extractPyinFrameCandidates(
   samples: Float32Array,
   startOffset: number,
-  windowW: number,
+  frameSize: number,
   sr: number,
   tauMin: number,
   tauMax: number,
   diffBuf: Float32Array,
-  cmndBuf: Float32Array
-): { rms: number; bestTau: number; minCmnd: number; betterTau: number; cmndHalfCheck: number } {
-  let energy = 0;
-  for (let i = 0; i < windowW; i++) {
-    const s = samples[startOffset + i];
-    energy += s * s;
-  }
-  const rms = Math.sqrt(energy / windowW);
+  cmndBuf: Float32Array,
+  minHz: number,
+  maxHz: number
+): PyinCandidate[] {
+  const intWin = frameSize - tauMax;
+  if (intWin < 64) return [];
 
   diffBuf[0] = 0;
   cmndBuf[0] = 1;
   let runningSum = 0;
-
   for (let tau = 1; tau <= tauMax; tau++) {
     let sum = 0;
-    for (let j = 0; j < windowW; j++) {
-      const d = samples[startOffset + j] - samples[startOffset + j + tau];
+    for (let i = 0; i < intWin; i++) {
+      const d = samples[startOffset + i] - samples[startOffset + i + tau];
       sum += d * d;
     }
     diffBuf[tau] = sum;
     runningSum += sum;
-    cmndBuf[tau] = runningSum > 0 ? (sum * tau) / runningSum : 1;
+    cmndBuf[tau] = runningSum > 1e-12 ? (sum * tau) / runningSum : 1;
   }
 
-  // Locate global minimum inside [tauMin, tauMax] for fallback & quality reference
-  let minVal = 1;
-  let minTau = tauMin;
-  for (let tau = tauMin; tau <= tauMax; tau++) {
-    if (cmndBuf[tau] < minVal) {
-      minVal = cmndBuf[tau];
-      minTau = tau;
+  // Collect every local minimum in CMND across [tauMin, tauMax] (ascending tau = highest freq first)
+  const localMins: Array<{ tau: number; val: number; isSubharmonic: boolean }> = [];
+  for (let tau = Math.max(2, tauMin); tau < tauMax; tau++) {
+    const v = cmndBuf[tau];
+    if (v <= cmndBuf[tau - 1] && v <= cmndBuf[tau + 1] && v <= 0.62) {
+      localMins.push({ tau, val: v, isSubharmonic: false });
     }
   }
+  if (localMins.length === 0) return [];
 
-  return {
-    rms,
-    bestTau: minTau,
-    minCmnd: minVal,
-    betterTau: minTau,
-    cmndHalfCheck: cmndBuf[Math.max(tauMin, Math.round(minTau / 2))] ?? 1,
-  };
-}
-
-function refineYinCandidateFromBuffers(
-  cmndBuf: Float32Array,
-  sr: number,
-  tauMin: number,
-  tauMax: number,
-  cmndThreshold: number,
-  fallbackMax: number
-): { hz: number; clarity: number } {
-  let bestTau = -1;
-
-  for (let tau = tauMin; tau < tauMax; tau++) {
-    if (cmndBuf[tau] < cmndThreshold) {
-      while (tau + 1 <= tauMax && cmndBuf[tau + 1] < cmndBuf[tau]) {
-        tau++;
-      }
-      bestTau = tau;
-      break;
-    }
-  }
-
-  if (bestTau === -1) {
-    let minVal = 1;
-    let minTau = -1;
-    for (let tau = tauMin; tau <= tauMax; tau++) {
-      if (cmndBuf[tau] < minVal) {
-        minVal = cmndBuf[tau];
-        minTau = tau;
-      }
-    }
-    if (minVal <= fallbackMax && minTau > 0) {
-      bestTau = minTau;
-    } else {
-      return { hz: 0, clarity: Math.max(0, 1 - minVal) };
-    }
-  }
-
-  // Gentler sub-harmonic check: avoid flipping true rich chest notes up an octave spuriously
-  if (bestTau >= tauMin * 2) {
-    const halfCenter = Math.round(bestTau / 2);
-    let bestHalfTau = halfCenter;
-    let bestHalfVal = 1;
-    for (
-      let k = Math.max(tauMin, halfCenter - 2);
-      k <= Math.min(tauMax, halfCenter + 2);
-      k++
-    ) {
-      if (cmndBuf[k] < bestHalfVal) {
-        bestHalfVal = cmndBuf[k];
-        bestHalfTau = k;
-      }
-    }
-    if (
-      bestHalfVal <= cmndThreshold + 0.04 &&
-      bestHalfVal <= cmndBuf[bestTau] * 1.12 + 0.03
-    ) {
-      bestTau = bestHalfTau;
-    }
-  }
-
-  let betterTau = bestTau;
-  if (bestTau > tauMin && bestTau < tauMax) {
-    const s0 = cmndBuf[bestTau - 1];
-    const s1 = cmndBuf[bestTau];
-    const s2 = cmndBuf[bestTau + 1];
-    const denom = 2 * (2 * s1 - s2 - s0);
-    if (Math.abs(denom) > 1e-6) {
-      const shift = (s2 - s0) / denom;
-      if (Math.abs(shift) <= 1) {
-        betterTau = bestTau + shift;
-      }
-    }
-  }
-
-  const hz = betterTau > 0 ? sr / betterTau : 0;
-  const clarity = Math.max(0, Math.min(1, 1 - cmndBuf[bestTau]));
-  return { hz, clarity };
-}
-
-/**
- * Leap-safe octave & glitch repair:
- * Fixes isolated single-frame spikes and transient +/-12 semitone errors while
- * preserving REAL wide melodic leaps (>5 semitones, chorus jumps, sustained octaves).
- */
-function smoothOctaveJumps(midiFrames: Float32Array): void {
-  const n = midiFrames.length;
-  const copy = new Float32Array(midiFrames);
-  const win: number[] = [];
-
-  for (let i = 0; i < n; i++) {
-    if (copy[i] <= 0) continue;
-
-    // Check immediate neighboring voiced count to drop isolated 1-frame glitches
-    let nearVoiced = 0;
-    for (let k = Math.max(0, i - 2); k <= Math.min(n - 1, i + 2); k++) {
-      if (copy[k] > 0) nearVoiced++;
-    }
-    if (nearVoiced <= 1) {
-      midiFrames[i] = 0;
-      continue;
-    }
-
-    win.length = 0;
-    for (let k = Math.max(0, i - 4); k <= Math.min(n - 1, i + 4); k++) {
-      if (k !== i && copy[k] > 0) win.push(copy[k]);
-    }
-    if (win.length >= 4) {
-      win.sort((a, b) => a - b);
-      const med = win[Math.floor(win.length / 2)];
-      const diff = copy[i] - med;
-
-      // Only repair if the jump does NOT persist cleanly into neighboring frames
-      let peersAtSelf = 0;
-      for (let k = Math.max(0, i - 3); k <= Math.min(n - 1, i + 3); k++) {
-        if (copy[k] > 0 && Math.abs(copy[k] - copy[i]) < 2.0) peersAtSelf++;
-      }
-
-      if (peersAtSelf <= 2) {
-        if (Math.abs(diff - 12) < 1.8) {
-          midiFrames[i] = copy[i] - 12;
-        } else if (Math.abs(diff + 12) < 1.8) {
-          midiFrames[i] = copy[i] + 12;
-        } else if (Math.abs(diff - 19) < 1.8) {
-          midiFrames[i] = copy[i] - 19;
-        }
-      }
-    }
-  }
-
-  // Gentle 3-point smoothing only across closely connected pitches (never smears wide leaps)
-  const smoothed = new Float32Array(midiFrames);
-  for (let i = 1; i < n - 1; i++) {
-    if (midiFrames[i] > 0 && midiFrames[i - 1] > 0 && midiFrames[i + 1] > 0) {
+  // Suppress integer-multiple sub-harmonics (2T, 3T, 4T, 5T) when a clear shorter period exists.
+  // For any periodic tone with true fundamental F0 = sr / T, CMND dips at T, 2T, 3T... while T/2 is high,
+  // so preferring the shortest deep period eliminates octave-down flips on high soprano and chorus hooks.
+  for (let i = 0; i < localMins.length; i++) {
+    const longer = localMins[i];
+    for (let j = 0; j < i; j++) {
+      const shorter = localMins[j];
+      if (shorter.isSubharmonic) continue;
+      if (shorter.val > 0.34) continue;
+      const ratio = longer.tau / shorter.tau;
+      const nearestInt = Math.round(ratio);
       if (
-        Math.abs(midiFrames[i - 1] - midiFrames[i]) < 1.5 &&
-        Math.abs(midiFrames[i + 1] - midiFrames[i]) < 1.5
+        nearestInt >= 2 &&
+        nearestInt <= 12 &&
+        Math.abs(ratio - nearestInt) / nearestInt <= 0.055 &&
+        shorter.val <= Math.max(0.24, longer.val + 0.14)
       ) {
-        smoothed[i] =
-          midiFrames[i - 1] * 0.25 + midiFrames[i] * 0.5 + midiFrames[i + 1] * 0.25;
-      }
-    }
-  }
-  midiFrames.set(smoothed);
-}
-
-function smoothArray(values: number[]): number[] {
-  if (values.length <= 2) return values;
-  const out = new Array<number>(values.length);
-  for (let i = 0; i < values.length; i++) {
-    const a = values[Math.max(0, i - 1)];
-    const b = values[i];
-    const c = values[Math.min(values.length - 1, i + 1)];
-    out[i] = a * 0.25 + b * 0.5 + c * 0.25;
-  }
-  return out;
-}
-
-function rollingMedian(values: number[], tailLen = 6): number {
-  const slice = values.length > tailLen ? values.slice(values.length - tailLen) : [...values];
-  slice.sort((a, b) => a - b);
-  return slice[Math.floor(slice.length / 2)];
-}
-
-function segmentMidiFramesToNotes(
-  midiFrames: Float32Array,
-  rmsFrames: Float32Array,
-  clarityFrames: Float32Array,
-  hopSec: number,
-  detectedBpm: number,
-  pass: PassConfig,
-  snapScaleKey: string | null
-): { notes: ExtractedPitchNote[]; minMidi: number; maxMidi: number } {
-  const frameCount = midiFrames.length;
-  const workMidi = new Float32Array(midiFrames);
-  smoothOctaveJumps(workMidi);
-
-  // Fill 1–3 frame unvoiced consonant dips if neighboring voiced frames agree closely
-  for (let i = 1; i < frameCount - 3; i++) {
-    if (workMidi[i] !== 0 || workMidi[i - 1] <= 0) continue;
-    for (let gap = 1; gap <= 3; gap++) {
-      if (i + gap < frameCount && workMidi[i + gap] > 0) {
-        if (Math.abs(workMidi[i - 1] - workMidi[i + gap]) < 0.9) {
-          for (let g = 0; g < gap; g++) {
-            const frac = (g + 1) / (gap + 1);
-            workMidi[i + g] =
-              workMidi[i - 1] * (1 - frac) + workMidi[i + gap] * frac;
-          }
-        }
+        longer.isSubharmonic = true;
         break;
       }
     }
   }
 
-  interface Segment {
-    startFrame: number;
-    endFrame: number;
-    pitches: number[];
-    rmsValues: number[];
-    rmsSum: number;
-    claritySum: number;
+  // Beta-CDF-like weight: strongly favors very low CMND dips while retaining secondary troughs
+  const candidates: PyinCandidate[] = [];
+  for (const lm of localMins) {
+    const t = lm.tau;
+    const s0 = cmndBuf[t - 1];
+    const s1 = cmndBuf[t];
+    const s2 = cmndBuf[t + 1];
+    const denom = 2 * (2 * s1 - s2 - s0);
+    let refinedTau = t;
+    if (Math.abs(denom) > 1e-7) {
+      const shift = (s2 - s0) / denom;
+      if (Math.abs(shift) <= 0.8) refinedTau = t + shift;
+    }
+    if (refinedTau <= 0) continue;
+
+    const hz = sr / refinedTau;
+    if (hz < minHz || hz > maxHz) continue;
+    const midi = 69 + 12 * Math.log2(hz / 440);
+    if (midi < MIDI_MIN_STATE - 0.5 || midi > MIDI_MAX_STATE + 0.5) continue;
+
+    // Clarity in [0..1]
+    const clarity = Math.max(0, Math.min(1, 1 - s1));
+    // Smooth threshold-passing probability mimicking pYIN Beta(2, 18) CDF with strong dip contrast
+    const pPass =
+      s1 <= 0.06
+        ? 0.98
+        : s1 <= 0.18
+        ? 0.98 - ((s1 - 0.06) / 0.12) * 0.36
+        : s1 <= 0.38
+        ? 0.62 - ((s1 - 0.18) / 0.2) * 0.44
+        : Math.max(0.02, 0.18 - ((s1 - 0.38) / 0.24) * 0.16);
+
+    // Fair vocal-range prior: completely flat across G#2–C6 (MIDI 44–84) so baritones & sopranos are never biased
+    const vocalPrior =
+      midi >= 44 && midi <= 84
+        ? 1.0
+        : midi < 44
+        ? Math.max(0.72, 1.0 - (44 - midi) * 0.03)
+        : Math.max(0.72, 1.0 - (midi - 84) * 0.03);
+
+    const subHarmWeight = lm.isSubharmonic ? 0.14 : 1.0;
+
+    candidates.push({
+      midi,
+      prob: pPass * vocalPrior * subHarmWeight,
+      clarity,
+    });
   }
 
-  const segments: Segment[] = [];
-  let active: Segment | null = null;
-  let offPitchStreak = 0;
+  candidates.sort((a, b) => b.prob - a.prob);
+  return candidates.slice(0, 6);
+}
 
-  for (let i = 0; i < frameCount; i++) {
-    const m = workMidi[i];
-    if (m <= 0) {
-      if (active) {
-        segments.push(active);
-        active = null;
-      }
-      offPitchStreak = 0;
-      continue;
+/**
+ * Global Viterbi HMM melody decoder:
+ * Finds the maximum-likelihood sequence of vocal MIDI states + unvoiced state
+ * across the entire track, enforcing smooth melodic continuity, resisting octave flips,
+ * and preserving genuine wide chorus leaps.
+ */
+function decodeViterbiMelody(
+  frameCandidates: PyinCandidate[][],
+  frameEnergyMask: Float32Array,
+  frameFormantMask: Float32Array | null
+): { midiTrace: Float32Array; voicedProb: Float32Array; confidence: Float32Array } {
+  const T = frameCandidates.length;
+  const midiTrace = new Float32Array(T);
+  const voicedProb = new Float32Array(T);
+  const confidence = new Float32Array(T);
+  if (T === 0) return { midiTrace, voicedProb, confidence };
+
+  const NEG_INF = -1e12;
+  const prevScores = new Float64Array(TOTAL_STATES);
+  const currScores = new Float64Array(TOTAL_STATES);
+  const backptr = new Uint8Array(T * TOTAL_STATES);
+
+  // Precompute balanced transition log-probability matrix between pitch states.
+  // Scaled relative to emission log-probabilities so true melodic leaps and rapid steps
+  // override stale pitch history immediately while still suppressing spurious octave flips.
+  const pitchTrans = new Float64Array(NUM_PITCH_STATES * NUM_PITCH_STATES);
+  for (let i = 0; i < NUM_PITCH_STATES; i++) {
+    for (let j = 0; j < NUM_PITCH_STATES; j++) {
+      const diff = Math.abs(i - j);
+      let logP: number;
+      if (diff === 0) logP = 0.0;
+      else if (diff <= 2) logP = -0.08 * diff;
+      else if (diff <= 5) logP = -0.16 - 0.11 * (diff - 2);
+      else if (diff <= 9) logP = -0.49 - 0.14 * (diff - 5);
+      else if (diff === 12) logP = -2.15; // Suppress spurious octave flips unless strong acoustic evidence agrees
+      else logP = -1.05 - 0.08 * (diff - 9);
+      pitchTrans[i * NUM_PITCH_STATES + j] = logP;
+    }
+  }
+
+  const STAY_UNVOICED = -0.06;
+  const UNVOICED_TO_VOICED = -0.95;
+  const VOICED_TO_UNVOICED = -0.95;
+  const UNVOICED_EMIT_BIAS = 0.02;
+
+  // Store continuous candidate MIDI closest to each integer state per frame
+  const bestStateMidi = new Float32Array(NUM_PITCH_STATES);
+  const bestStateClarity = new Float32Array(NUM_PITCH_STATES);
+  const emission = new Float64Array(TOTAL_STATES);
+
+  // Helper to fill emission log-probs for frame t
+  const fillEmission = (t: number) => {
+    for (let s = 0; s < TOTAL_STATES; s++) emission[s] = -7.8;
+    bestStateMidi.fill(0);
+    bestStateClarity.fill(0);
+
+    const energy = frameEnergyMask[t];
+    const formant = frameFormantMask ? frameFormantMask[t] : 1.0;
+    const cands = frameCandidates[t];
+    const activeGate = energy * formant;
+
+    if (cands.length === 0 || activeGate < 0.032) {
+      emission[UNVOICED_STATE] = Math.log(0.97);
+      return;
     }
 
-    if (!active) {
-      active = {
-        startFrame: i,
-        endFrame: i,
-        pitches: [m],
-        rmsValues: [rmsFrames[i]],
-        rmsSum: rmsFrames[i],
-        claritySum: clarityFrames[i],
-      };
-      offPitchStreak = 0;
+    let maxVoicedP = 0;
+    for (const c of cands) {
+      const state = Math.max(0, Math.min(NUM_PITCH_STATES - 1, Math.round(c.midi) - MIDI_MIN_STATE));
+      const pScaled = Math.max(0.01, Math.min(0.98, c.prob * (0.52 + 0.48 * activeGate)));
+      const logE = Math.log(pScaled) * 1.45;
+      if (logE > emission[state]) {
+        emission[state] = logE;
+        bestStateMidi[state] = c.midi;
+        bestStateClarity[state] = c.clarity;
+      }
+      if (pScaled > maxVoicedP) maxVoicedP = pScaled;
+    }
+
+    const pUnvoiced = Math.max(0.02, Math.min(0.96, 1 - maxVoicedP * 0.96));
+    emission[UNVOICED_STATE] = Math.log(pUnvoiced) * 1.45 + UNVOICED_EMIT_BIAS;
+  };
+
+  // Initialization at frame 0
+  fillEmission(0);
+  for (let s = 0; s < TOTAL_STATES; s++) {
+    prevScores[s] = emission[s] + (s === UNVOICED_STATE ? 0 : -0.8);
+  }
+
+  // Forward pass
+  for (let t = 1; t < T; t++) {
+    fillEmission(t);
+    const rowOff = t * TOTAL_STATES;
+
+    // Best voiced previous state for quick transition into unvoiced
+    let bestPrevVoicedScore = NEG_INF;
+    let bestPrevVoicedIdx = 0;
+    for (let p = 0; p < NUM_PITCH_STATES; p++) {
+      if (prevScores[p] > bestPrevVoicedScore) {
+        bestPrevVoicedScore = prevScores[p];
+        bestPrevVoicedIdx = p;
+      }
+    }
+
+    for (let s = 0; s < NUM_PITCH_STATES; s++) {
+      let best = prevScores[UNVOICED_STATE] + UNVOICED_TO_VOICED;
+      let arg = UNVOICED_STATE;
+      // Search plausible melodic band (+/- 18 semitones covers all singing intervals cleanly)
+      const pLo = Math.max(0, s - 18);
+      const pHi = Math.min(NUM_PITCH_STATES - 1, s + 18);
+      for (let p = pLo; p <= pHi; p++) {
+        const sc = prevScores[p] + pitchTrans[p * NUM_PITCH_STATES + s];
+        if (sc > best) {
+          best = sc;
+          arg = p;
+        }
+      }
+      currScores[s] = best + emission[s];
+      backptr[rowOff + s] = arg;
+    }
+
+    // Unvoiced state update
+    const stayU = prevScores[UNVOICED_STATE] + STAY_UNVOICED;
+    const fromV = bestPrevVoicedScore + VOICED_TO_UNVOICED;
+    if (stayU >= fromV) {
+      currScores[UNVOICED_STATE] = stayU + emission[UNVOICED_STATE];
+      backptr[rowOff + UNVOICED_STATE] = UNVOICED_STATE;
     } else {
-      // Compare against rolling median with 2-frame debounce so natural vibrato / scoops
-      // never shatter a long drawn-out sung note while genuine steps split cleanly.
-      const refPitch = rollingMedian(active.pitches, 9);
-      const semitoneDiff = Math.abs(m - refPitch);
-      if (semitoneDiff <= 0.92) {
-        active.endFrame = i;
-        active.pitches.push(m);
-        active.rmsValues.push(rmsFrames[i]);
-        active.rmsSum += rmsFrames[i];
-        active.claritySum += clarityFrames[i];
-        offPitchStreak = 0;
-      } else {
-        offPitchStreak++;
-        if (offPitchStreak >= 2 || semitoneDiff >= 1.65) {
-          segments.push(active);
-          active = {
-            startFrame: i,
-            endFrame: i,
-            pitches: [m],
-            rmsValues: [rmsFrames[i]],
-            rmsSum: rmsFrames[i],
-            claritySum: clarityFrames[i],
-          };
-          offPitchStreak = 0;
-        } else {
-          // Single-frame excursion: keep note alive using reference pitch for stability
-          active.endFrame = i;
-          active.pitches.push(m);
-          active.rmsValues.push(rmsFrames[i]);
-          active.rmsSum += rmsFrames[i];
-          active.claritySum += clarityFrames[i];
+      currScores[UNVOICED_STATE] = fromV + emission[UNVOICED_STATE];
+      backptr[rowOff + UNVOICED_STATE] = bestPrevVoicedIdx;
+    }
+
+    prevScores.set(currScores);
+  }
+
+  // Backtrack globally optimal path
+  const path = new Uint8Array(T);
+  let lastBestState = UNVOICED_STATE;
+  let lastBestScore = prevScores[UNVOICED_STATE];
+  for (let s = 0; s < NUM_PITCH_STATES; s++) {
+    if (prevScores[s] > lastBestScore) {
+      lastBestScore = prevScores[s];
+      lastBestState = s;
+    }
+  }
+  path[T - 1] = lastBestState;
+  for (let t = T - 2; t >= 0; t--) {
+    path[t] = backptr[(t + 1) * TOTAL_STATES + path[t + 1]];
+  }
+
+  // Reconstruct continuous sub-semitone MIDI trace & confidence
+  for (let t = 0; t < T; t++) {
+    const st = path[t];
+    if (st === UNVOICED_STATE) {
+      midiTrace[t] = 0;
+      voicedProb[t] = 0;
+      confidence[t] = 0;
+      continue;
+    }
+    const targetMidi = st + MIDI_MIN_STATE;
+    const cands = frameCandidates[t];
+    let bestCand: PyinCandidate | null = null;
+    let bestDist = Infinity;
+    for (const c of cands) {
+      const d = Math.abs(c.midi - targetMidi);
+      if (d < bestDist && d <= 1.2) {
+        bestDist = d;
+        bestCand = c;
+      }
+    }
+    midiTrace[t] = bestCand ? bestCand.midi : targetMidi;
+    voicedProb[t] = bestCand ? Math.min(1, bestCand.prob * frameEnergyMask[t]) : 0.45 * frameEnergyMask[t];
+    confidence[t] = bestCand ? bestCand.clarity : 0.45;
+  }
+
+  return { midiTrace, voicedProb, confidence };
+}
+
+function rollingMedian(values: number[], tailLen = 5): number {
+  const slice = values.slice(Math.max(0, values.length - tailLen)).sort((a, b) => a - b);
+  return slice[Math.floor(slice.length / 2)] ?? values[values.length - 1] ?? 60;
+}
+
+function measureVibratoAndContour(
+  segmentMidi: number[],
+  dominantMidi: number,
+  hopSec: number
+): { pitchPoints: PitchPoint[]; vibrato: VibratoConfig } {
+  const count = segmentMidi.length;
+  const durSec = count * hopSec;
+  if (count < 2) {
+    return {
+      pitchPoints: [
+        { offsetRatio: 0, cents: 0 },
+        { offsetRatio: 1, cents: 0 },
+      ],
+      vibrato: { depthCents: 0, rateHz: 5.2, onsetRatio: 0.45 },
+    };
+  }
+
+  const maxPts = durSec >= 1.4 ? 20 : durSec >= 0.7 ? 14 : 8;
+  const pitchPoints: PitchPoint[] = [];
+  const sampleCount = Math.min(count, maxPts);
+  for (let i = 0; i < sampleCount; i++) {
+    const idx = sampleCount === 1 ? 0 : Math.round((i / (sampleCount - 1)) * (count - 1));
+    const cents = Math.round(
+      Math.max(-240, Math.min(240, (segmentMidi[idx] - dominantMidi) * 100))
+    );
+    pitchPoints.push({
+      offsetRatio: Number((sampleCount === 1 ? 0 : i / (sampleCount - 1)).toFixed(3)),
+      cents,
+    });
+  }
+  pitchPoints[0].offsetRatio = 0;
+  pitchPoints[pitchPoints.length - 1].offsetRatio = 1;
+
+  // Estimate natural vibrato depth & rate on sustained notes (>= 0.35s)
+  let vibrato: VibratoConfig = { depthCents: 0, rateHz: 5.3, onsetRatio: 0.45 };
+  if (durSec >= 0.35 && count >= 14) {
+    const tailStart = Math.floor(count * 0.3);
+    const tail = segmentMidi.slice(tailStart);
+    const mean = tail.reduce((a, b) => a + b, 0) / tail.length;
+    const devs = tail.map((m) => (m - mean) * 100);
+    const rmsCents = Math.sqrt(devs.reduce((a, b) => a + b * b, 0) / devs.length);
+    let zeroCrossings = 0;
+    for (let i = 1; i < devs.length; i++) {
+      if ((devs[i - 1] < 0 && devs[i] >= 0) || (devs[i - 1] > 0 && devs[i] <= 0)) {
+        zeroCrossings++;
+      }
+    }
+    const tailDur = tail.length * hopSec;
+    const estRate = tailDur > 0.15 ? zeroCrossings / (2 * tailDur) : 5.3;
+    if (rmsCents >= 10 && rmsCents <= 68 && estRate >= 3.2 && estRate <= 8.5) {
+      vibrato = {
+        depthCents: Math.round(Math.min(58, rmsCents * 1.35)),
+        rateHz: Number(estRate.toFixed(1)),
+        onsetRatio: 0.35,
+      };
+    }
+  }
+
+  return { pitchPoints, vibrato };
+}
+
+/**
+ * Instantly re-segments a cached Viterbi pitch analysis into sustained vocal notes.
+ * Runs in < 5ms so preview modal sliders update live without re-decoding audio.
+ */
+export function segmentAnalysisToNotes(
+  analysis: CachedPitchAnalysis,
+  bpm: number,
+  partialTuning?: Partial<PitchSegmentationTuning>
+): PitchTrackingResult {
+  const tuning: PitchSegmentationTuning = {
+    dropoutBridgeMs: Math.max(0, Math.min(320, partialTuning?.dropoutBridgeMs ?? DEFAULT_PITCH_TUNING.dropoutBridgeMs)),
+    stability: Math.max(0, Math.min(100, partialTuning?.stability ?? DEFAULT_PITCH_TUNING.stability)),
+    minNoteMs: Math.max(40, Math.min(250, partialTuning?.minNoteMs ?? DEFAULT_PITCH_TUNING.minNoteMs)),
+    octaveShift:
+      partialTuning?.octaveShift === -12 || partialTuning?.octaveShift === 12
+        ? partialTuning.octaveShift
+        : 0,
+    snapScaleKey: partialTuning?.snapScaleKey ?? null,
+  };
+
+  const { midiTrace, confidence, vocalRms, hopSec } = analysis;
+  const n = midiTrace.length;
+  const safeBpm = Math.max(40, Math.min(240, bpm || analysis.detectedBpm || 120));
+  const beatsPerSec = safeBpm / 60;
+
+  if (n === 0) {
+    return {
+      notes: [],
+      detectedBpm: safeBpm,
+      detectedTimeSignature: analysis.detectedTimeSignature,
+      minMidi: 60,
+      maxMidi: 60,
+      analyzedSec: analysis.analyzedSec,
+      isStereoMix: analysis.isStereoMix,
+      isFlatDrone: false,
+      analysis,
+      tuning,
+    };
+  }
+
+  // Working copy with octave shift & dropout bridging
+  const workMidi = new Float32Array(midiTrace);
+  if (tuning.octaveShift !== 0) {
+    for (let i = 0; i < n; i++) {
+      if (workMidi[i] > 0) {
+        workMidi[i] = Math.max(24, Math.min(108, workMidi[i] + tuning.octaveShift));
+      }
+    }
+  }
+
+  // Stage A: Bridge short consonant / vibrato unvoiced dropouts (up to dropoutBridgeMs)
+  // on the same sustained note, while keeping distinct melodic pitch steps & phrase rests clean.
+  const maxGapFrames = Math.round(tuning.dropoutBridgeMs / 1000 / Math.max(0.004, hopSec));
+  const maxBridgeSemitones = 0.58 + (tuning.stability / 100) * 0.28; // ~0.58 to 0.86 semitones (same note w/ vibrato)
+
+  if (maxGapFrames >= 1) {
+    let i = 0;
+    while (i < n) {
+      if (workMidi[i] > 0) {
+        i++;
+        continue;
+      }
+      const gapStart = i;
+      while (i < n && workMidi[i] <= 0) i++;
+      const gapEnd = i;
+      const gapLen = gapEnd - gapStart;
+
+      if (gapStart > 0 && gapEnd < n && gapLen <= maxGapFrames) {
+        const leftMidi = workMidi[gapStart - 1];
+        const rightMidi = workMidi[gapEnd];
+        const pitchDiff = Math.abs(rightMidi - leftMidi);
+        const allowBridge = pitchDiff <= maxBridgeSemitones;
+
+        if (allowBridge) {
+          const bridgePitch = (leftMidi + rightMidi) * 0.5;
+          for (let k = gapStart; k < gapEnd; k++) {
+            workMidi[k] = bridgePitch;
+          }
         }
       }
     }
   }
-  if (active) segments.push(active);
 
-  const beatsPerSec = Math.max(40, detectedBpm) / 60;
+  // Stage B: Light 3-frame median smoothing to tame single-frame micro-glitches while keeping scoops
+  const smoothed = new Float32Array(workMidi);
+  for (let i = 1; i < n - 1; i++) {
+    const a = workMidi[i - 1];
+    const b = workMidi[i];
+    const c = workMidi[i + 1];
+    if (a > 0 && b > 0 && c > 0) {
+      const sorted = [a, b, c].sort((x, y) => x - y);
+      smoothed[i] = sorted[1];
+    }
+  }
+
+  // Stage C: Segment continuous voiced frames into sustained notes with isolated pending-break hysteresis
+  // (divergent frames are buffered separately so they never pollute the current note's median anchor).
+  const splitThreshold = 0.52 + (tuning.stability / 100) * 0.42; // 0.52 to 0.94 st (0.76 st at default stability=58)
+  const minFrames = Math.max(2, Math.round((tuning.minNoteMs / 1000) / Math.max(0.004, hopSec)));
+  const minDurSec = tuning.minNoteMs / 1000;
+
+  interface RawSeg {
+    startFrame: number;
+    endFrame: number;
+    midis: number[];
+    rmsSum: number;
+    confSum: number;
+  }
+
+  interface PendingFrame {
+    frame: number;
+    midi: number;
+    rms: number;
+    conf: number;
+  }
+
+  const rawSegments: RawSeg[] = [];
+  let curr: RawSeg | null = null;
+  let pendingFrames: PendingFrame[] = [];
+
+  for (let i = 0; i < n; i++) {
+    const m = smoothed[i];
+    if (m <= 0) {
+      if (curr) {
+        // Flush any short trailing jitter frames into curr if close, otherwise end cleanly
+        rawSegments.push(curr);
+        curr = null;
+      }
+      pendingFrames = [];
+      continue;
+    }
+
+    if (!curr) {
+      curr = {
+        startFrame: i,
+        endFrame: i + 1,
+        midis: [m],
+        rmsSum: vocalRms[i],
+        confSum: confidence[i],
+      };
+      pendingFrames = [];
+      continue;
+    }
+
+    const anchor = rollingMedian(curr.midis, 12);
+    const diff = Math.abs(m - anchor);
+    if (diff >= splitThreshold) {
+      pendingFrames.push({ frame: i, midi: m, rms: vocalRms[i], conf: confidence[i] });
+      // Require 3 consecutive divergent frames (~30ms) to split, keeping vibrato/scoops intact
+      // while cleanly separating real 1-semitone and 2-semitone melodic steps.
+      if (pendingFrames.length >= 3) {
+        rawSegments.push(curr);
+        const firstP = pendingFrames[0];
+        let seedRms = 0;
+        let seedConf = 0;
+        const seedMidis: number[] = [];
+        for (const pf of pendingFrames) {
+          seedMidis.push(pf.midi);
+          seedRms += pf.rms;
+          seedConf += pf.conf;
+        }
+        curr = {
+          startFrame: firstP.frame,
+          endFrame: i + 1,
+          midis: seedMidis,
+          rmsSum: seedRms,
+          confSum: seedConf,
+        };
+        pendingFrames = [];
+      }
+    } else {
+      // Returned inside current note pitch band -> absorb any pending micro-excursion back into curr
+      if (pendingFrames.length > 0) {
+        for (const pf of pendingFrames) {
+          curr.midis.push(pf.midi);
+          curr.rmsSum += pf.rms;
+          curr.confSum += pf.conf;
+        }
+        pendingFrames = [];
+      }
+      curr.endFrame = i + 1;
+      curr.midis.push(m);
+      curr.rmsSum += vocalRms[i];
+      curr.confSum += confidence[i];
+    }
+  }
+  if (curr) rawSegments.push(curr);
+
+  // Stage D: Merge adjacent same-pitch segments separated by tiny bridged rests (respects dropoutBridgeMs = 0!)
+  const samePitchMergeSec =
+    tuning.dropoutBridgeMs <= 0 ? 0.025 : (tuning.dropoutBridgeMs / 1000) * 1.08;
+  const merged: RawSeg[] = [];
+  for (const seg of rawSegments) {
+    if (seg.midis.length === 0) continue;
+    const durSec = (seg.endFrame - seg.startFrame) * hopSec;
+    if (seg.endFrame - seg.startFrame < minFrames || durSec < minDurSec) {
+      // Absorb ultra-short passing blips into immediately adjacent note if close in pitch
+      const prev = merged[merged.length - 1];
+      if (prev && (seg.startFrame - prev.endFrame) * hopSec <= 0.08) {
+        const pm = rollingMedian(prev.midis, 7);
+        const sm = rollingMedian(seg.midis, 5);
+        if (Math.abs(pm - sm) <= 2.2) {
+          prev.endFrame = seg.endFrame;
+          prev.midis.push(...seg.midis);
+          prev.rmsSum += seg.rmsSum;
+          prev.confSum += seg.confSum;
+        }
+      }
+      continue;
+    }
+
+    const prev = merged[merged.length - 1];
+    if (prev) {
+      const gapSec = (seg.startFrame - prev.endFrame) * hopSec;
+      const prevPitch = Math.round(rollingMedian(prev.midis, 8));
+      const currPitch = Math.round(rollingMedian(seg.midis, 8));
+      if (gapSec <= samePitchMergeSec && Math.abs(prevPitch - currPitch) === 0) {
+        prev.endFrame = seg.endFrame;
+        prev.midis.push(...seg.midis);
+        prev.rmsSum += seg.rmsSum;
+        prev.confSum += seg.confSum;
+        continue;
+      }
+    }
+
+    merged.push({ ...seg, midis: [...seg.midis] });
+  }
+
+  // Stage E: Convert to ExtractedPitchNote with NO upper duration cap
   const notes: ExtractedPitchNote[] = [];
   let minMidi = 127;
   let maxMidi = 0;
+  let longestNoteBeats = 0;
+  const distinctPitches = new Set<number>();
 
-  for (const seg of segments) {
-    const segStartSec = seg.startFrame * hopSec;
-    const durSec = (seg.endFrame - seg.startFrame + 1) * hopSec;
-    const avgClarity = seg.claritySum / seg.pitches.length;
-    if (
-      durSec < pass.minNoteDurationSec ||
-      seg.pitches.length < pass.minFrames ||
-      avgClarity < pass.minClarity
-    ) {
-      continue;
+  for (const seg of merged) {
+    const startSec = seg.startFrame * hopSec;
+    const durationSec = Math.max(minDurSec, (seg.endFrame - seg.startFrame) * hopSec);
+    const sortedMidis = [...seg.midis].sort((a, b) => a - b);
+    const medianMidi = sortedMidis[Math.floor(sortedMidis.length / 2)] ?? 60;
+    let midiPitch = Math.round(medianMidi);
+    if (tuning.snapScaleKey) {
+      midiPitch = quantizeMidiToScale(midiPitch, tuning.snapScaleKey);
     }
+    midiPitch = Math.max(36, Math.min(96, midiPitch));
 
-    const sortedPitches = [...seg.pitches].sort((a, b) => a - b);
-    const medianMidiFloat = sortedPitches[Math.floor(sortedPitches.length / 2)];
-    const quantizedMidi = snapScaleKey
-      ? quantizeMidiToScale(medianMidiFloat, snapScaleKey)
-      : Math.round(medianMidiFloat);
-    const clampedMidi = Math.max(40, Math.min(86, quantizedMidi));
+    const { pitchPoints, vibrato } = measureVibratoAndContour(seg.midis, midiPitch, hopSec);
+    const frameLen = Math.max(1, seg.endFrame - seg.startFrame);
+    const avgRms = seg.rmsSum / frameLen;
+    const avgConf = seg.confSum / frameLen;
+    const velocity = Math.max(52, Math.min(122, Math.round(58 + Math.min(1, avgRms * 1.4) * 60)));
 
-    // Preserve exact song timing (fine 0.005-beat resolution, no coarse 1/16 snapping)
-    let startBeat = Number((segStartSec * beatsPerSec).toFixed(3));
-    let startSec = Number(segStartSec.toFixed(3));
-    let durationSec = Number(Math.max(0.06, durSec).toFixed(3));
-    const durationBeats = Number(
-      Math.max(0.125, durationSec * beatsPerSec).toFixed(3)
-    );
+    const startBeat = Number((startSec * beatsPerSec).toFixed(3));
+    const durationBeats = Number(Math.max(0.08, durationSec * beatsPerSec).toFixed(3));
 
-    const prev = notes[notes.length - 1];
-    if (prev) {
-      const prevEndSec = (prev.startSec ?? prev.startBeat / beatsPerSec) + (prev.durationSec ?? prev.durationBeats / beatsPerSec);
-      const gapSec = startSec - prevEndSec;
-      const gapBeats = startBeat - (prev.startBeat + prev.durationBeats);
-
-      // Merge identical-MIDI fragments separated by tiny vibrato/consonant dips (NO 4.5-beat cap!)
-      if (
-        prev.midiPitch === clampedMidi &&
-        gapSec >= -0.04 &&
-        gapSec <= 0.1 &&
-        (prev.durationBeats + durationBeats) <= 24.0
-      ) {
-        const mergedEndSec = Math.max(prevEndSec, startSec + durationSec);
-        prev.durationSec = Number((mergedEndSec - (prev.startSec ?? 0)).toFixed(3));
-        prev.durationBeats = Number(
-          Math.max(prev.durationBeats, mergedEndSec * beatsPerSec - prev.startBeat).toFixed(3)
-        );
-        prev.confidence = Number(Math.max(prev.confidence, avgClarity).toFixed(2));
-        continue;
-      }
-
-      if (gapBeats < -0.06 && startBeat <= prev.startBeat + 0.04) {
-        if (avgClarity > prev.confidence && seg.pitches.length >= pass.minFrames + 2) {
-          prev.midiPitch = clampedMidi;
-          prev.confidence = Number(avgClarity.toFixed(2));
-          prev.durationSec = Math.max(prev.durationSec ?? 0, durationSec);
-          prev.durationBeats = Number(Math.max(prev.durationBeats, durationBeats).toFixed(3));
-          minMidi = Math.min(minMidi, clampedMidi);
-          maxMidi = Math.max(maxMidi, clampedMidi);
-        }
-        continue;
-      }
-      if (prev.startBeat + prev.durationBeats > startBeat) {
-        const trimmedBeats = Math.max(0.125, startBeat - prev.startBeat);
-        prev.durationBeats = Number(trimmedBeats.toFixed(3));
-        prev.durationSec = Number(Math.max(0.06, trimmedBeats / beatsPerSec).toFixed(3));
-      }
-    }
-
-    minMidi = Math.min(minMidi, clampedMidi);
-    maxMidi = Math.max(maxMidi, clampedMidi);
-
-    const smoothPitches = smoothArray(smoothArray(seg.pitches));
-    const sampleRatios = [0, 0.25, 0.5, 0.75, 1];
-    const pitchPoints: PitchPoint[] = sampleRatios.map((r) => {
-      const idx = Math.min(
-        smoothPitches.length - 1,
-        Math.max(0, Math.round(r * (smoothPitches.length - 1)))
-      );
-      const rawCents = (smoothPitches[idx] - clampedMidi) * 100;
-      const cents = Math.round(Math.max(-65, Math.min(65, rawCents)));
-      return { offsetRatio: r, cents };
-    });
-
-    let vibrato: VibratoConfig = { depthCents: 0, rateHz: 5.4, onsetRatio: 0.65 };
-    if (durSec >= 0.48 && smoothPitches.length >= 16 && avgClarity >= 0.58) {
-      const tailStart = Math.floor(smoothPitches.length * 0.42);
-      const tail = smoothPitches.slice(tailStart);
-      const tailMean = tail.reduce((a, b) => a + b, 0) / tail.length;
-      const residuals = tail.map((p) => (p - tailMean) * 100);
-      let maxAbs = 0;
-      let zeroCrossings = 0;
-      for (let k = 0; k < residuals.length; k++) {
-        maxAbs = Math.max(maxAbs, Math.abs(residuals[k]));
-        if (
-          k > 0 &&
-          ((residuals[k - 1] < 0 && residuals[k] >= 0) ||
-            (residuals[k - 1] > 0 && residuals[k] <= 0))
-        ) {
-          zeroCrossings++;
-        }
-      }
-      const tailDurSec = tail.length * hopSec;
-      const estRateHz = zeroCrossings / 2 / Math.max(0.18, tailDurSec);
-      if (maxAbs >= 14 && maxAbs <= 65 && estRateHz >= 3.8 && estRateHz <= 7.4) {
-        vibrato = {
-          depthCents: Math.min(44, Math.round(maxAbs * 0.62)),
-          rateHz: Number(estRateHz.toFixed(1)),
-          onsetRatio: 0.48,
-        };
-      }
-    }
-
-    const avgRms = seg.rmsSum / seg.pitches.length;
-    const velocity = Math.max(66, Math.min(114, Math.round(68 + avgRms * 165)));
-    const confidence = Number(avgClarity.toFixed(2));
+    if (midiPitch < minMidi) minMidi = midiPitch;
+    if (midiPitch > maxMidi) maxMidi = midiPitch;
+    if (durationBeats > longestNoteBeats) longestNoteBeats = durationBeats;
+    distinctPitches.add(midiPitch);
 
     notes.push({
       startBeat,
       durationBeats,
-      startSec,
-      durationSec,
-      midiPitch: clampedMidi,
+      startSec: Number(startSec.toFixed(4)),
+      durationSec: Number(durationSec.toFixed(4)),
+      midiPitch,
       velocity,
       pitchPoints,
       vibrato,
-      confidence,
+      confidence: Number(Math.max(0.15, Math.min(1, avgConf)).toFixed(3)),
     });
   }
 
-  return { notes, minMidi, maxMidi };
-}
-
-function scoreMelodicPass(
-  notes: ExtractedPitchNote[],
-  analyzedSec: number
-): { score: number; isFlatDrone: boolean; pitchStdDev: number } {
-  if (notes.length === 0) {
-    return { score: -1, isFlatDrone: false, pitchStdDev: 0 };
+  // Ensure strictly non-overlapping sequential start times while preserving full sustains
+  for (let i = 1; i < notes.length; i++) {
+    const prev = notes[i - 1];
+    const currNote = notes[i];
+    if (
+      typeof prev.startSec === 'number' &&
+      typeof prev.durationSec === 'number' &&
+      typeof currNote.startSec === 'number' &&
+      prev.startSec + prev.durationSec > currNote.startSec
+    ) {
+      prev.durationSec = Number(Math.max(0.05, currNote.startSec - prev.startSec).toFixed(4));
+      prev.durationBeats = Number(Math.max(0.08, prev.durationSec * beatsPerSec).toFixed(3));
+    }
   }
-  const pitches = notes.map((n) => n.midiPitch);
-  const distinctPitches = new Set(pitches).size;
-  const meanPitch = pitches.reduce((a, b) => a + b, 0) / pitches.length;
-  const variance =
-    pitches.reduce((acc, p) => acc + (p - meanPitch) * (p - meanPitch), 0) /
-    pitches.length;
-  const pitchStdDev = Math.sqrt(variance);
 
-  const durs = notes.map((n) => n.durationBeats);
-  const meanDur = durs.reduce((a, b) => a + b, 0) / durs.length;
-  const durVar =
-    durs.reduce((acc, d) => acc + (d - meanDur) * (d - meanDur), 0) / durs.length;
-  const durStdDev = Math.sqrt(durVar);
-
-  const avgConf = notes.reduce((acc, n) => acc + n.confidence, 0) / notes.length;
-  const totalSec = notes.reduce((acc, n) => acc + (n.durationSec ?? 0), 0);
-  const coverage = Math.min(1, totalSec / Math.max(1, analyzedSec * 0.72));
-  const densityScore = Math.min(1, notes.length / Math.max(4, analyzedSec * 0.85));
-  const diversityScore = Math.min(1, distinctPitches / 6) * 0.55 + Math.min(1, pitchStdDev / 3.2) * 0.45;
-  const rhythmVariety = Math.min(1, durStdDev / 0.45);
-
+  const pitchSpan = notes.length > 0 ? maxMidi - minMidi : 0;
   const isFlatDrone =
-    notes.length >= 6 && (distinctPitches <= 1 || pitchStdDev < 0.35);
+    notes.length >= 6 && (distinctPitches.size <= 2 || pitchSpan <= 2);
 
-  let score =
-    densityScore * 0.25 +
-    avgConf * 0.28 +
-    diversityScore * 0.28 +
-    coverage * 0.1 +
-    rhythmVariety * 0.09;
-
-  if (isFlatDrone) {
-    score -= 0.45;
-  }
-
-  return { score, isFlatDrone, pitchStdDev };
+  return {
+    notes,
+    detectedBpm: safeBpm,
+    detectedTimeSignature: analysis.detectedTimeSignature,
+    minMidi: notes.length > 0 ? minMidi : 60,
+    maxMidi: notes.length > 0 ? maxMidi : 60,
+    analyzedSec: analysis.analyzedSec,
+    vocalStartSec: notes[0]?.startSec,
+    vocalEndSec:
+      notes.length > 0
+        ? (notes[notes.length - 1].startSec ?? 0) + (notes[notes.length - 1].durationSec ?? 0)
+        : undefined,
+    longestNoteBeats: Number(longestNoteBeats.toFixed(3)),
+    isStereoMix: analysis.isStereoMix,
+    isFlatDrone,
+    analysis,
+    tuning,
+  };
 }
 
+/**
+ * Full ground-up pure-DSP vocal pitch analysis from stereo or mono PCM:
+ * 1. Stereo Mid/Side 240 Hz crossover isolation (untouched on mono/acapella)
+ * 2. Harmonic/percussive transient suppression
+ * 3. Vocal bandpass + pre-attenuation formant gating
+ * 4. Multi-candidate pYIN (~10ms hop)
+ * 5. Global Viterbi HMM melody path decoding
+ * 6. Onset- and dropout-bridge note segmentation
+ */
 export async function extractVocalPitchFromStereoOrMono(
-  fullBandMono: Float32Array,
-  vocalTargetMono: Float32Array,
+  leftChannel: Float32Array,
+  rightChannel: Float32Array | null,
   sampleRate: number,
-  options: PitchTrackingOptions = {},
-  isStereoMix = false
+  options: PitchTrackingOptions = {}
 ): Promise<PitchTrackingResult> {
-  const {
-    targetBpm,
-    autoDetectBpm = true,
-    minVocalHz = 95, // G2 — captures male baritone/tenor while rejecting kick/sub-bass bleed
-    maxVocalHz = 1100, // C#6 — captures soprano belts & falsetto
-    minNoteDurationSec,
-    snapScaleKey = null,
-    lowSpecFast = false,
-    onProgress,
-  } = options;
+  const report = (stage: string, pct: number) => {
+    options.onStage?.(stage, pct);
+    options.onProgress?.(pct);
+  };
+  const checkAbort = () => {
+    if (options.abortSignal?.aborted) {
+      throw new Error('Vocal pitch analysis canceled.');
+    }
+  };
 
-  const targetSr = lowSpecFast ? 9600 : TARGET_ANALYSIS_SR;
-  const monoForBpm = downsampleMono(fullBandMono, sampleRate, targetSr);
-  const vocalMono = downsampleMono(vocalTargetMono, sampleRate, targetSr);
-  const effectiveSr = sampleRate <= targetSr + 100 ? sampleRate : targetSr;
+  checkAbort();
+  report('Isolating vocal band', 10);
+  const fullLeft = downsampleMono(leftChannel, sampleRate, TARGET_ANALYSIS_SR);
+  const fullRight = rightChannel
+    ? downsampleMono(rightChannel, sampleRate, TARGET_ANALYSIS_SR)
+    : null;
+  const sr = sampleRate <= TARGET_ANALYSIS_SR + 100 ? sampleRate : TARGET_ANALYSIS_SR;
 
-  // Estimate exact BPM & meter from the FULL-BAND envelope (before vocal bandpass removes drums)
-  const tempoAndMeter = estimateTempoAndMeterFromAudio(monoForBpm, effectiveSr);
-  const detectedBpm = autoDetectBpm
-    ? tempoAndMeter.bpm
-    : targetBpm || tempoAndMeter.bpm;
-  const detectedTimeSignature: TimeSignature = tempoAndMeter.timeSignature;
-
-  // Vocal-focused bandpass copy (steep 185 Hz–3000 Hz on stereo mixes; 95 Hz–3000 Hz on mono stems)
-  const filtered = new Float32Array(vocalMono);
-  applyVocalBandpassInPlace(filtered, effectiveSr, isStereoMix);
-
-  const tauMin = Math.max(4, Math.floor(effectiveSr / maxVocalHz));
-  const tauMax = Math.ceil(effectiveSr / (isStereoMix ? Math.max(125, minVocalHz) : minVocalHz));
-  const windowW = lowSpecFast ? 320 : 440; // ~40 ms integration window
-  const frameSpan = windowW + tauMax + 2;
-  const hopSize = lowSpecFast ? 200 : 176; // ~16 ms hop
-  const hopSec = hopSize / effectiveSr;
-  const frameCount = Math.max(0, Math.floor((filtered.length - frameSpan) / hopSize));
-  const analyzedSec = Number((filtered.length / effectiveSr).toFixed(2));
-
-  if (frameCount <= 0) {
-    onProgress?.(100);
-    return {
-      notes: [],
-      detectedBpm,
-      detectedTimeSignature,
-      minMidi: 60,
-      maxMidi: 72,
-      analyzedSec,
-      isStereoMix,
-      isFlatDrone: false,
-    };
-  }
-
-  const filteredRms = computeRmsEnvelope(filtered, windowW, hopSize);
-  const sortedRms = Array.from(filteredRms).sort((a, b) => a - b);
-  const p95Rms =
-    sortedRms.length > 0 ? sortedRms[Math.floor(sortedRms.length * 0.95)] : 0.05;
-
-  // Only enforce strict vocal-formant gating on stereo mixes (mono/acapella stems bypass it)
-  const formantRatios = isStereoMix
-    ? computeVocalFormantRatios(monoForBpm, vocalMono, effectiveSr, windowW, hopSize)
+  const isPreIsolated = Boolean(options.skipPreFilter || options.preIsolatedStem);
+  const isolatedSource = options.preIsolatedStem
+    ? downsampleMono(options.preIsolatedStem.samples, options.preIsolatedStem.sampleRate, sr)
     : null;
 
-  const passes: PassConfig[] = [
-    {
-      cmndThreshold: 0.2,
-      fallbackMax: 0.34,
-      minClarity: 0.56,
-      minNoteDurationSec: minNoteDurationSec ?? 0.095,
-      rmsPercentileFactor: 0.1,
-      rmsAbsFloor: 0.002,
-      minFormantRatio: isStereoMix ? 0.36 : 0,
-      minFrames: 4,
-    },
-    {
-      cmndThreshold: 0.28,
-      fallbackMax: 0.44,
-      minClarity: 0.45,
-      minNoteDurationSec: Math.min(minNoteDurationSec ?? 0.085, 0.085),
-      rmsPercentileFactor: 0.06,
-      rmsAbsFloor: 0.001,
-      minFormantRatio: isStereoMix ? 0.26 : 0,
-      minFrames: 3,
-    },
-    {
-      cmndThreshold: 0.36,
-      fallbackMax: 0.52,
-      minClarity: 0.36,
-      minNoteDurationSec: 0.075,
-      rmsPercentileFactor: 0.035,
-      rmsAbsFloor: 0.0005,
-      minFormantRatio: isStereoMix ? 0.18 : 0,
-      minFrames: 3,
-    },
-  ];
+  const { vocalMono, fullBandMono, isStereoMix } = isolatedSource
+    ? {
+        vocalMono: isolatedSource,
+        fullBandMono: fullRight
+          ? (() => {
+              const mix = new Float32Array(fullLeft.length);
+              for (let i = 0; i < fullLeft.length; i++) mix[i] = 0.5 * (fullLeft[i] + fullRight[i]);
+              return mix;
+            })()
+          : fullLeft,
+        isStereoMix: Boolean(options.preIsolatedStem?.meta.isStereoSource),
+      }
+    : fullRight && !options.skipPreFilter
+    ? buildCenterEnhancedVocalMono(fullLeft, fullRight, sr)
+    : { vocalMono: new Float32Array(fullLeft), fullBandMono: fullLeft, isStereoMix: false };
 
-  const passMidi = passes.map(() => new Float32Array(frameCount));
-  const passClarity = passes.map(() => new Float32Array(frameCount));
-  const rmsFrames = new Float32Array(frameCount);
+  const analyzedSec = Number((vocalMono.length / Math.max(1, sr)).toFixed(3));
+  const waveformPeaks = buildWaveformPeaks(vocalMono, 1600);
 
-  const diffBuf = new Float32Array(tauMax + 4);
-  const cmndBuf = new Float32Array(tauMax + 4);
-  const chunkYieldInterval = lowSpecFast ? 100 : 160;
+  await yieldFrame();
+  checkAbort();
+
+  // Tempo detection runs on full-band mix so drums/kick lock exact BPM cleanly
+  let detectedBpm = options.targetBpm && options.targetBpm >= 45 ? options.targetBpm : 120;
+  let detectedTimeSignature: TimeSignature = '4/4';
+  if (options.autoDetectBpm !== false && !options.targetBpm) {
+    const tempo = estimateTempoAndMeterFromAudio(fullBandMono, sr);
+    detectedBpm = tempo.bpm;
+    detectedTimeSignature = tempo.timeSignature;
+  }
+
+  report(isPreIsolated ? 'Refining isolated vocal stem' : 'Separating harmonics from drums', 24);
+  if (!isPreIsolated) {
+    // Suppress sharp percussive hits before bandpass & pYIN on raw mixes
+    suppressPercussiveTransientsInPlace(vocalMono, sr);
+    applyVocalBandpassInPlace(vocalMono, sr, isStereoMix);
+  } else {
+    // Sub-rumble & residual bass cleanup on already-separated stems
+    applyBiquadHighpassInPlace(vocalMono, sr, isStereoMix ? 185 : 72, isStereoMix ? 2 : 1);
+  }
+
+  const hopSec = options.lowSpecFast ? 0.015 : 0.01; // 10ms hop (~100 Hz)
+  const hopSize = Math.max(64, Math.round(sr * hopSec));
+  const minHz = options.minVocalHz ?? (isStereoMix ? 105 : 82);
+  const maxHz = options.maxVocalHz ?? 1120;
+  const tauMin = Math.max(2, Math.floor(sr / maxHz));
+  const tauMax = Math.max(tauMin + 8, Math.ceil(sr / minHz));
+  const frameSize = Math.max(tauMax * 2 + 16, Math.round(sr * 0.042)); // ~42ms window
+  const frameCount = Math.max(0, Math.floor((vocalMono.length - frameSize) / hopSize));
+
+  const rmsRaw = computeRmsEnvelope(vocalMono, frameSize, hopSize);
+  const sortedRms = Array.from(rmsRaw).sort((a, b) => a - b);
+  const p90Rms = sortedRms[Math.floor(sortedRms.length * 0.9)] ?? 0.05;
+  const p20Rms = sortedRms[Math.floor(sortedRms.length * 0.2)] ?? 0.005;
+  const normRms = new Float32Array(frameCount);
+  const energyMask = new Float32Array(frameCount);
+  const activeDenom = Math.max(1e-5, p90Rms - p20Rms * 0.5);
 
   for (let f = 0; f < frameCount; f++) {
-    const start = f * hopSize;
-    const raw = computeYinRawCandidate(
-      filtered,
-      start,
-      windowW,
-      effectiveSr,
+    const r = rmsRaw[f] ?? 0;
+    const rel = Math.max(0, Math.min(1, (r - p20Rms * 0.25) / activeDenom));
+    normRms[f] = Math.max(0, Math.min(1, r / Math.max(1e-5, p90Rms)));
+    const gateFrac = isPreIsolated && isStereoMix ? 0.13 : 0.035;
+    energyMask[f] = r < Math.max(0.0025, p90Rms * gateFrac) ? 0 : Math.min(1, Math.pow(rel, 0.5));
+  }
+
+  // Formant gate only on stereo commercial mixes (hard-gates pure kick/bass intros
+  // while keeping quiet/breathy opening vocal phrases intact).
+  let formantMask: Float32Array | null = null;
+  if (isStereoMix) {
+    // On already-isolated stems (Deep DSP or local Demucs/audio-separator), compare
+    // formant vs low-end within the isolated stem itself so loud raw kick/bass cannot
+    // mute a cleanly separated vocal stem.
+    const ratioRef = isPreIsolated ? vocalMono : fullBandMono;
+    const ratios = computeVocalFormantRatios(ratioRef, vocalMono, sr, frameSize, hopSize);
+    formantMask = new Float32Array(frameCount);
+    for (let f = 0; f < frameCount; f++) {
+      const ratio = ratios[f] ?? 0;
+      formantMask[f] =
+        ratio < 0.22 ? 0.0 : ratio < 0.36 ? 0.42 + ((ratio - 0.22) / 0.14) * 0.58 : 1.0;
+    }
+  }
+
+  report('Tracking pitch candidates', 38);
+  const diffBuf = new Float32Array(tauMax + 2);
+  const cmndBuf = new Float32Array(tauMax + 2);
+  const frameCandidates: PyinCandidate[][] = new Array(frameCount);
+
+  const yieldEvery = options.lowSpecFast ? 120 : 160;
+  for (let f = 0; f < frameCount; f++) {
+    if (f > 0 && f % yieldEvery === 0) {
+      checkAbort();
+      report('Tracking pitch candidates', 38 + Math.round((f / Math.max(1, frameCount)) * 38));
+      await yieldFrame();
+    }
+    const startOffset = f * hopSize;
+    if (energyMask[f] < 0.04) {
+      frameCandidates[f] = [];
+      continue;
+    }
+    frameCandidates[f] = extractPyinFrameCandidates(
+      vocalMono,
+      startOffset,
+      frameSize,
+      sr,
       tauMin,
       tauMax,
       diffBuf,
-      cmndBuf
+      cmndBuf,
+      minHz,
+      maxHz
     );
-    rmsFrames[f] = raw.rms;
-    const fRatio = formantRatios ? (formantRatios[f] ?? 1) : 1;
-
-    for (let p = 0; p < passes.length; p++) {
-      const cfg = passes[p];
-      const floor = Math.max(cfg.rmsAbsFloor, Math.min(0.08, p95Rms * cfg.rmsPercentileFactor));
-      if (raw.rms < floor) continue;
-      if (fRatio < cfg.minFormantRatio) continue;
-      const est = refineYinCandidateFromBuffers(
-        cmndBuf,
-        effectiveSr,
-        tauMin,
-        tauMax,
-        cfg.cmndThreshold,
-        cfg.fallbackMax
-      );
-      passClarity[p][f] = est.clarity;
-      if (
-        est.hz >= minVocalHz &&
-        est.hz <= maxVocalHz &&
-        est.clarity >= cfg.minClarity
-      ) {
-        passMidi[p][f] = 69 + 12 * Math.log2(est.hz / 440);
-      }
-    }
-
-    if (f > 0 && f % chunkYieldInterval === 0) {
-      onProgress?.(Math.min(88, Math.round((f / frameCount) * 88)));
-      await yieldFrame();
-    }
   }
 
-  let bestResult: { notes: ExtractedPitchNote[]; minMidi: number; maxMidi: number } = {
-    notes: [],
-    minMidi: 60,
-    maxMidi: 72,
-  };
-  let bestScore = -2;
-  let bestFlatDrone = false;
+  report('Decoding optimal melody path', 82);
+  await yieldFrame();
+  const decoded = decodeViterbiMelody(frameCandidates, energyMask, formantMask);
 
-  for (let p = 0; p < passes.length; p++) {
-    const candidate = segmentMidiFramesToNotes(
-      passMidi[p],
-      rmsFrames,
-      passClarity[p],
-      hopSec,
-      detectedBpm,
-      passes[p],
-      snapScaleKey
-    );
-    const { score, isFlatDrone } = scoreMelodicPass(candidate.notes, analyzedSec);
-    if (score > bestScore) {
-      bestScore = score;
-      bestResult = candidate;
-      bestFlatDrone = isFlatDrone;
-    }
-  }
-
-  const vocalStartSec = bestResult.notes.length > 0
-    ? Number((bestResult.notes[0].startSec ?? 0).toFixed(2))
-    : 0;
-  const lastNote = bestResult.notes[bestResult.notes.length - 1];
-  const vocalEndSec = lastNote
-    ? Number(((lastNote.startSec ?? 0) + (lastNote.durationSec ?? 0)).toFixed(2))
-    : analyzedSec;
-  const longestNoteBeats = bestResult.notes.reduce(
-    (acc, n) => Math.max(acc, n.durationBeats),
-    0
-  );
-
-  onProgress?.(100);
-
-  return {
-    notes: bestResult.notes,
+  const analysis: CachedPitchAnalysis = {
+    analyzedSec,
+    hopSec: hopSize / sr,
+    frameCount,
+    waveformPeaks,
+    midiTrace: decoded.midiTrace,
+    voicedProb: decoded.voicedProb,
+    vocalRms: normRms,
+    confidence: decoded.confidence,
     detectedBpm,
     detectedTimeSignature,
-    minMidi: bestResult.notes.length > 0 ? bestResult.minMidi : 60,
-    maxMidi: bestResult.notes.length > 0 ? bestResult.maxMidi : 72,
-    analyzedSec,
-    vocalStartSec,
-    vocalEndSec,
-    longestNoteBeats: Number(longestNoteBeats.toFixed(2)),
     isStereoMix,
-    isFlatDrone: bestFlatDrone,
+    sourceSampleRate: sampleRate,
   };
+
+  report('Building sustained notes', 94);
+  const mergedTuning: Partial<PitchSegmentationTuning> = {
+    ...DEFAULT_PITCH_TUNING,
+    ...options.tuning,
+    minNoteMs:
+      options.tuning?.minNoteMs ??
+      (options.minNoteDurationSec ? Math.round(options.minNoteDurationSec * 1000) : DEFAULT_PITCH_TUNING.minNoteMs),
+    snapScaleKey: options.tuning?.snapScaleKey ?? options.snapScaleKey ?? null,
+  };
+
+  const result = segmentAnalysisToNotes(analysis, detectedBpm, mergedTuning);
+  report('Ready for preview', 100);
+  if (options.preIsolatedStem) {
+    result.isolationMeta = options.preIsolatedStem.meta;
+    result.isolatedVocalPcm = options.preIsolatedStem.samples;
+    result.isolatedVocalSampleRate = options.preIsolatedStem.sampleRate;
+  }
+  return result;
 }
 
 export async function extractVocalPitchFromPcm(
-  rawSamples: Float32Array,
+  samples: Float32Array,
   sampleRate: number,
   options: PitchTrackingOptions = {}
 ): Promise<PitchTrackingResult> {
-  return extractVocalPitchFromStereoOrMono(
-    rawSamples,
-    rawSamples,
-    sampleRate,
-    options,
-    false
-  );
+  return extractVocalPitchFromStereoOrMono(samples, null, sampleRate, options);
+}
+
+function buildMonoAudioBuffer(
+  ctx: AudioContext,
+  samples: Float32Array,
+  sampleRate: number
+): AudioBuffer {
+  const buf = ctx.createBuffer(1, Math.max(1, samples.length), sampleRate);
+  buf.getChannelData(0).set(samples);
+  return buf;
 }
 
 export async function decodeAndTrackAudioBufferSource(
-  source: ArrayBuffer,
+  audioArrayBuffer: ArrayBuffer,
   options: PitchTrackingOptions = {}
-): Promise<PitchTrackingResult> {
+): Promise<
+  PitchTrackingResult & {
+    audioBuffer?: AudioBuffer;
+    isolatedVocalBuffer?: AudioBuffer | null;
+  }
+> {
   const AudioCtx =
     window.AudioContext ||
     (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+  if (!AudioCtx) {
+    throw new Error('Web Audio decoding is not supported in this browser.');
+  }
+
   const ctx = new AudioCtx();
   try {
-    const decoded = await ctx.decodeAudioData(source.slice(0));
-    const len = decoded.length;
-    const channels = decoded.numberOfChannels;
+    const decoded = await ctx.decodeAudioData(audioArrayBuffer.slice(0));
+    const left = decoded.getChannelData(0);
+    const right = decoded.numberOfChannels >= 2 ? decoded.getChannelData(1) : null;
 
-    if (channels >= 2) {
-      const left = decoded.getChannelData(0);
-      const right = decoded.getChannelData(1);
-      const mono = new Float32Array(len);
-      for (let i = 0; i < len; i++) {
-        mono[i] = (left[i] + right[i]) * 0.5;
-      }
-      const { vocalMono, isStereoMix } = buildCenterEnhancedVocalMono(
-        left,
-        right,
-        decoded.sampleRate
+    let activePreIsolated = options.preIsolatedStem;
+    let isolatedVocalBuffer: AudioBuffer | null = null;
+    const requestedEngine: VocalIsolationEngine = options.isolationEngine ?? 'fast-dsp';
+    const strength = options.isolationStrength ?? 68;
+
+    // If caller supplied a pre-separated local stem (e.g. Demucs WAV), build its preview buffer directly
+    if (activePreIsolated) {
+      isolatedVocalBuffer = buildMonoAudioBuffer(
+        ctx,
+        activePreIsolated.samples,
+        activePreIsolated.sampleRate
       );
-      return await extractVocalPitchFromStereoOrMono(
-        mono,
-        vocalMono,
-        decoded.sampleRate,
-        options,
-        isStereoMix
-      );
+    } else if (requestedEngine === 'deep-dsp') {
+      const iso = await runVocalIsolationInWorker(left, right, decoded.sampleRate, {
+        engine: 'deep-dsp',
+        strength,
+        signal: options.abortSignal,
+        onStage: (stage, pct) => {
+          const scaled = Math.max(4, Math.min(62, Math.round(pct * 0.62)));
+          options.onStage?.(stage, scaled);
+          options.onProgress?.(scaled);
+        },
+      });
+      activePreIsolated = {
+        samples: iso.isolatedVocal,
+        sampleRate: iso.sampleRate,
+        meta: iso.meta,
+      };
+      isolatedVocalBuffer = buildMonoAudioBuffer(ctx, iso.isolatedVocal, iso.sampleRate);
     }
 
-    const mono = decoded.getChannelData(0);
-    return await extractVocalPitchFromStereoOrMono(
-      mono,
-      mono,
+    const scaleOffset = activePreIsolated && !options.preIsolatedStem ? 62 : 0;
+    const scaleFactor = activePreIsolated && !options.preIsolatedStem ? 0.38 : 1.0;
+    const res = await extractVocalPitchFromStereoOrMono(
+      left,
+      right,
       decoded.sampleRate,
-      options,
-      false
+      {
+        ...options,
+        preIsolatedStem: activePreIsolated,
+        skipPreFilter: Boolean(activePreIsolated || options.skipPreFilter),
+        onStage: (stage, pct) => {
+          const mapped = Math.round(scaleOffset + pct * scaleFactor);
+          options.onStage?.(stage, mapped);
+          options.onProgress?.(mapped);
+        },
+        onProgress: (pct) => {
+          options.onProgress?.(Math.round(scaleOffset + pct * scaleFactor));
+        },
+      }
     );
+
+    return {
+      ...res,
+      audioBuffer: decoded,
+      isolatedVocalBuffer,
+    };
   } finally {
-    void ctx.close().catch(() => {});
+    ctx.close().catch(() => {
+      // Ignore close failure
+    });
+  }
+}
+
+export async function decodeWavStemToPcm(
+  wavArrayBuffer: ArrayBuffer
+): Promise<{ samples: Float32Array; sampleRate: number }> {
+  const AudioCtx =
+    window.AudioContext ||
+    (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+  if (!AudioCtx) {
+    throw new Error('Web Audio decoding is not supported in this browser.');
+  }
+  const ctx = new AudioCtx();
+  try {
+    const decoded = await ctx.decodeAudioData(wavArrayBuffer.slice(0));
+    const len = decoded.length;
+    const mono = new Float32Array(len);
+    if (decoded.numberOfChannels >= 2) {
+      const ch0 = decoded.getChannelData(0);
+      const ch1 = decoded.getChannelData(1);
+      for (let i = 0; i < len; i++) {
+        mono[i] = 0.5 * (ch0[i] + ch1[i]);
+      }
+    } else {
+      mono.set(decoded.getChannelData(0));
+    }
+    return { samples: mono, sampleRate: decoded.sampleRate };
+  } finally {
+    ctx.close().catch(() => {
+      // Ignore close failure
+    });
   }
 }

@@ -84,12 +84,103 @@ jobs:
       - name: Build VocaStudio.vst3 Windows x64 plugin
         shell: pwsh
         run: |
-          cmake -S vst3-plugin -B vst3-plugin/build-win64 -A x64 -DVOCASTUDIO_BUILD_PLUGIN=ON -DVOCASTUDIO_BUILD_TESTS=ON
-          cmake --build vst3-plugin/build-win64 --config Release --parallel
-          & "vst3-plugin/build-win64/Release/test_vsp_state.exe"
-          $bundleDir = "vst3-plugin/build-win64/VST3/Release/VocaStudio.vst3"
-          if (-not (Test-Path -LiteralPath $bundleDir)) { throw "Missing VocaStudio.vst3 bundle at $bundleDir" }
-          Compress-Archive -Path $bundleDir, "vst3-plugin/README.md" -DestinationPath "release/VocaStudio-VST3-Windows-x64.zip" -Force
+          $ErrorActionPreference = "Stop"
+          $sdkRoot = Join-Path $env:RUNNER_TEMP "vst3sdk"
+          $buildDir = Join-Path $env:RUNNER_TEMP "vst3build"
+
+          if (Test-Path -LiteralPath $sdkRoot) {
+            Remove-Item -LiteralPath $sdkRoot -Recurse -Force
+          }
+
+          Write-Host "Cloning Steinberg VST3 SDK v3.7.12_build_20 into short path: $sdkRoot"
+          git config --global core.longpaths true
+          $cloned = $false
+          for ($attempt = 1; $attempt -le 3; $attempt++) {
+            try {
+              if ($attempt -gt 1 -and (Test-Path -LiteralPath $sdkRoot)) {
+                Remove-Item -LiteralPath $sdkRoot -Recurse -Force
+              }
+              git clone --depth 1 --branch v3.7.12_build_20 https://github.com/steinbergmedia/vst3sdk.git $sdkRoot
+              if ($LASTEXITCODE -ne 0) { throw "git clone failed with exit code $LASTEXITCODE" }
+              Push-Location $sdkRoot
+              try {
+                git submodule update --init --recursive --depth 1 base cmake pluginterfaces public.sdk
+                if ($LASTEXITCODE -ne 0) {
+                  Write-Warning "Shallow submodule init failed; retrying full submodule init..."
+                  git submodule update --init --recursive base cmake pluginterfaces public.sdk
+                  if ($LASTEXITCODE -ne 0) { throw "git submodule update failed with exit code $LASTEXITCODE" }
+                }
+              } finally {
+                Pop-Location
+              }
+              $cloned = $true
+              break
+            } catch {
+              Write-Warning "Attempt $attempt failed: $_"
+              Start-Sleep -Seconds (5 * $attempt)
+            }
+          }
+          if (-not $cloned) { throw "Failed to clone Steinberg VST3 SDK after 3 attempts." }
+
+          if (Test-Path -LiteralPath $buildDir) {
+            Remove-Item -LiteralPath $buildDir -Recurse -Force
+          }
+
+          Write-Host "Configuring VocaStudio.vst3 (Windows x64)..."
+          cmake -S "vst3-plugin" -B $buildDir `
+            -A x64 `
+            -DVST3_SDK_ROOT="$sdkRoot" `
+            -DVOCASTUDIO_BUILD_PLUGIN=ON `
+            -DVOCASTUDIO_BUILD_TESTS=ON `
+            -DSMTG_ENABLE_VST3_PLUGIN_EXAMPLES=OFF `
+            -DSMTG_ENABLE_VST3_HOSTING_EXAMPLES=OFF `
+            -DSMTG_ENABLE_VSTGUI_SUPPORT=OFF `
+            -DSMTG_ADD_VSTGUI=OFF `
+            -DSMTG_ADD_VST3_PLUGINS_SAMPLES=OFF `
+            -DSMTG_ADD_VST3_HOSTING_SAMPLES=OFF `
+            -DSMTG_CREATE_PLUGIN_LINK=OFF `
+            -DSMTG_CREATE_MODULE_INFO=OFF `
+            -DSMTG_RUN_VST_VALIDATOR=OFF `
+            -DSMTG_ENABLE_TARGET_VARS_FILE_GENERATION=OFF `
+            -DSMTG_USE_STATIC_CRT=ON
+          if ($LASTEXITCODE -ne 0) { throw "CMake configure failed with exit code $LASTEXITCODE" }
+
+          Write-Host "Building VocaStudio.vst3 (Release)..."
+          cmake --build $buildDir --config Release --parallel
+          if ($LASTEXITCODE -ne 0) { throw "CMake build failed with exit code $LASTEXITCODE" }
+
+          $testExe = Get-ChildItem -Path $buildDir -Recurse -Filter "test_vsp_state.exe" -File | Select-Object -First 1
+          if (-not $testExe) {
+            Get-ChildItem -Path $buildDir -Recurse -Depth 4 | Select-Object FullName
+            throw "Missing test_vsp_state.exe under $buildDir"
+          }
+          Write-Host "Running VSP1 unit tests: $($testExe.FullName)"
+          & $testExe.FullName
+          if ($LASTEXITCODE -ne 0) { throw "test_vsp_state.exe failed with exit code $LASTEXITCODE" }
+
+          $bundle = Get-ChildItem -Path $buildDir -Recurse -Filter "VocaStudio.vst3" | Where-Object { $_.PSIsContainer } | Select-Object -First 1
+          if (-not $bundle) {
+            # Some SDK/CMake layouts emit a standalone .vst3 DLL file instead of a directory bundle
+            $bundle = Get-ChildItem -Path $buildDir -Recurse -Filter "VocaStudio.vst3" -File | Select-Object -First 1
+          }
+          if (-not $bundle) {
+            Get-ChildItem -Path $buildDir -Recurse -Depth 5 | Select-Object FullName
+            throw "Missing VocaStudio.vst3 bundle anywhere under $buildDir"
+          }
+          Write-Host "Found VST3 bundle: $($bundle.FullName)"
+
+          if ($bundle.PSIsContainer) {
+            $resDir = Join-Path $bundle.FullName "Contents\Resources"
+            if (-not (Test-Path -LiteralPath $resDir)) {
+              New-Item -ItemType Directory -Path $resDir -Force | Out-Null
+            }
+            $modInfo = Join-Path $resDir "moduleinfo.json"
+            if (-not (Test-Path -LiteralPath $modInfo)) {
+              Copy-Item -LiteralPath "vst3-plugin/resource/moduleinfo.json" -Destination $modInfo -Force
+            }
+          }
+
+          Compress-Archive -Path $bundle.FullName, "vst3-plugin/README.md" -DestinationPath "release/VocaStudio-VST3-Windows-x64.zip" -Force
           Compress-Archive -Path "vst3-plugin/CMakeLists.txt", "vst3-plugin/README.md", "vst3-plugin/build-vst3.ps1", "vst3-plugin/build-vst3.sh", "vst3-plugin/source", "vst3-plugin/resource", "vst3-plugin/tests" -DestinationPath "release/VocaStudio-VST3-Source.zip" -Force
           node scripts/prepare-github-release.mjs --checksums-only
 
@@ -116,7 +207,8 @@ jobs:
             "- Native VST3 plugin (``VocaStudio.vst3``) and Steinberg ``.vstpreset`` exporter with zero localhost ports.",
             "- Deterministic vocal phrasing & tuning for Synthesizer V (``.svp``), OpenUTAU (``.ustx``), Vocaloid 5-7 (``.vpr``), Vocaloid 4 / Piapro Studio (``.vsqx``), and MIDI (``.mid`` / ``.midi``).",
             "- Optional FL Studio 21.1+ Piano Roll ``.pyscript`` export.",
-            "- Song Import with enhanced LRC lyric sync and deterministic YIN DSP vocal pitch tracking.",
+            "- Song Import (BETA) with parallel multi-site lyric consensus (Genius, AZLyrics, LRCLIB, SongLyrics, lyrics.ovh), full-lyric preservation from line 1, and pure-DSP pYIN + Viterbi vocal pitch extraction.",
+            "- Built-in waveform & pitch preview modal with A/B audition, live dropout-bridging sliders, and quick Merge/Split/Octave edits before apply.",
             "- Native Windows Open/Save dialogs and ``.vsp`` project files.",
             "- In-app Windows Desktop auto-updater (Published Web URL + GitHub Releases, SHA-256 verification, safe rollback swap)."
           ) -join "`n"

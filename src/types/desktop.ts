@@ -60,6 +60,32 @@ export interface DesktopOpenedProjectPayload {
   content: string;
 }
 
+export interface StemSeparatorSettings {
+  tool: 'auto' | 'demucs' | 'audio-separator' | 'custom';
+  customPath: string;
+  model: string;
+  device: 'auto' | 'cpu' | 'cuda';
+}
+
+export interface StemSeparatorStatus {
+  available: boolean;
+  activeTool: 'demucs' | 'audio-separator' | 'custom' | null;
+  activeExecutable: string | null;
+  demucsPath: string | null;
+  audioSeparatorPath: string | null;
+  ffmpegPath: string | null;
+  cudaAvailable: boolean;
+  settings: StemSeparatorSettings;
+  message: string;
+}
+
+export interface StemSeparatorProgressEvent {
+  jobId: string;
+  stage: string;
+  pct: number;
+  detail?: string;
+}
+
 export interface VocaStudioDesktopAPI {
   isDesktop: boolean;
   platform: string;
@@ -95,6 +121,21 @@ export interface VocaStudioDesktopAPI {
     patch: Partial<Pick<DesktopUpdaterSettings, 'webBaseUrl' | 'githubRepo' | 'autoCheckOnLaunch'>>
   ) => Promise<DesktopUpdateStateSnapshot>;
   skipUpdateVersion: (version: string | null) => Promise<DesktopUpdateStateSnapshot>;
+  getStemSeparatorStatus?: () => Promise<StemSeparatorStatus>;
+  saveStemSeparatorSettings?: (
+    patch: Partial<StemSeparatorSettings>
+  ) => Promise<StemSeparatorStatus>;
+  pickStemSeparatorExecutable?: () => Promise<{ canceled: boolean; filePath?: string }>;
+  runStemSeparator?: (request: {
+    jobId: string;
+    fileName: string;
+    audioBytes: Uint8Array;
+  }) => Promise<
+    | { ok: true; wavBytes: Uint8Array; toolUsed: string }
+    | { ok: false; error: string }
+  >;
+  cancelStemSeparator?: (jobId?: string) => Promise<{ canceled: boolean }>;
+  onStemSeparatorProgress?: (cb: (event: StemSeparatorProgressEvent) => void) => () => void;
   onUpdaterStateChanged: (cb: (state: DesktopUpdateStateSnapshot) => void) => () => void;
   onMenuCommand: (cb: (command: DesktopMenuCommand) => void) => () => void;
   onOpenProjectFromOS: (

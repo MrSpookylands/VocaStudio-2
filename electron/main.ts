@@ -15,6 +15,10 @@ import {
   safeFetchBinary,
 } from '../shared/songLinkService';
 import { DesktopUpdaterService } from './updaterService';
+import {
+  StemSeparatorService,
+  type StemSeparatorSettings,
+} from './stemSeparatorService';
 
 interface WindowBoundsState {
   width: number;
@@ -60,6 +64,7 @@ let lastExportDir = '';
 let pendingOpenProjectPath: string | null = extractVspArg(process.argv);
 const authorizedProjectPaths = new Set<string>();
 const desktopUpdater = new DesktopUpdaterService(() => mainWindow);
+const stemSeparator = new StemSeparatorService(() => mainWindow);
 
 function extractVspArg(argv: string[]): string | null {
   for (let i = 1; i < argv.length; i++) {
@@ -588,6 +593,68 @@ function registerIpcHandlers(): void {
       );
     }
   );
+
+  ipcMain.handle('vocastudio:separator-status', async (event) => {
+    validateIpcSender(event);
+    return await stemSeparator.getStatus();
+  });
+
+  ipcMain.handle(
+    'vocastudio:separator-save-settings',
+    async (event, patch: Partial<StemSeparatorSettings>) => {
+      validateIpcSender(event);
+      return await stemSeparator.saveSettings(patch || {});
+    }
+  );
+
+  ipcMain.handle('vocastudio:separator-pick-exe', async (event) => {
+    validateIpcSender(event);
+    const parent = mainWindow && !mainWindow.isDestroyed() ? mainWindow : undefined;
+    const filters =
+      process.platform === 'win32'
+        ? [{ name: 'Executable / Script', extensions: ['exe', 'cmd', 'bat', 'py'] }]
+        : [{ name: 'All Files', extensions: ['*'] }];
+    const dialogOpts: Electron.OpenDialogOptions = {
+      title: 'Select Local Stem Separator CLI Executable',
+      properties: ['openFile'],
+      filters,
+    };
+    const res = parent
+      ? await dialog.showOpenDialog(parent, dialogOpts)
+      : await dialog.showOpenDialog(dialogOpts);
+    if (res.canceled || res.filePaths.length === 0) {
+      return { canceled: true };
+    }
+    return { canceled: false, filePath: res.filePaths[0] };
+  });
+
+  ipcMain.handle(
+    'vocastudio:separator-run',
+    async (
+      event,
+      request: { jobId: string; fileName: string; audioBytes: Uint8Array }
+    ) => {
+      validateIpcSender(event);
+      const safeJobId =
+        typeof request?.jobId === 'string' && request.jobId.trim()
+          ? request.jobId.trim()
+          : stemSeparator.createJobId();
+      const rawBytes =
+        request?.audioBytes instanceof Uint8Array
+          ? request.audioBytes
+          : new Uint8Array(request?.audioBytes || []);
+      return await stemSeparator.separateAudioBytes({
+        jobId: safeJobId,
+        fileName: typeof request?.fileName === 'string' ? request.fileName : 'input.wav',
+        audioBytes: rawBytes,
+      });
+    }
+  );
+
+  ipcMain.handle('vocastudio:separator-cancel', (event, jobId?: string) => {
+    validateIpcSender(event);
+    return stemSeparator.cancelJob(typeof jobId === 'string' ? jobId : undefined);
+  });
 }
 
 const gotSingleInstanceLock = app.requestSingleInstanceLock();
@@ -619,6 +686,7 @@ if (!gotSingleInstanceLock) {
   });
 
   app.on('window-all-closed', () => {
+    stemSeparator.cancelJob();
     if (process.platform !== 'darwin') {
       app.quit();
     }

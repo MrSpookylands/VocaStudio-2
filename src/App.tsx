@@ -977,8 +977,8 @@ export default function App() {
       setNeedsRetune(false);
       centerRollOnNotes(nextProject.notes);
       const winNote =
-        placed.matchedWindow && placed.matchedWindow.isExcerpt
-          ? ` · ${placed.matchedWindow.lineCount} LRC lines`
+        placed.matchedWindow && (placed.matchedWindow.totalLines ?? placed.matchedWindow.lineCount) > 0
+          ? ` · ${placed.matchedWindow.totalLines ?? placed.matchedWindow.lineCount} lines kept from line 1`
           : '';
       showToast(
         `Copied vocal pitch (${nextProject.notes.filter((n) => !n.isBreath).length} notes at ${nextBpm} BPM · ${nextTimeSig}${winNote})`
@@ -1048,8 +1048,8 @@ export default function App() {
       setNeedsRetune(false);
       centerRollOnNotes(nextProject.notes);
       const winNote =
-        placed.matchedWindow && placed.matchedWindow.isExcerpt
-          ? ` · ${placed.matchedWindow.lineCount} LRC lines`
+        placed.matchedWindow && (placed.matchedWindow.totalLines ?? placed.matchedWindow.lineCount) > 0
+          ? ` · ${placed.matchedWindow.totalLines ?? placed.matchedWindow.lineCount} lines kept from line 1`
           : '';
       showToast(
         `Matched "${nextProject.title}" lyrics & vocal pitch (${nextBpm} BPM · ${nextTimeSig}${winNote})`

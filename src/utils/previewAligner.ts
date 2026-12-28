@@ -265,7 +265,7 @@ function mergePitchContours(
     return group[0].pitchPoints && group[0].pitchPoints.length >= 2
       ? group[0].pitchPoints.map((pt) => ({
           offsetRatio: Math.max(0, Math.min(1, pt.offsetRatio)),
-          cents: Math.round(Math.max(-90, Math.min(90, pt.cents))),
+          cents: Math.round(Math.max(-240, Math.min(240, pt.cents))),
         }))
       : [
           { offsetRatio: 0, cents: 0 },
@@ -292,7 +292,7 @@ function mergePitchContours(
       const absBeat = n.startBeat + pt.offsetRatio * n.durationBeats;
       const ratio = Math.max(0, Math.min(1, (absBeat - startBeat) / span));
       const cents = Math.round(
-        Math.max(-90, Math.min(90, semiOffsetCents + pt.cents))
+        Math.max(-240, Math.min(240, semiOffsetCents + pt.cents))
       );
       rawPts.push({ offsetRatio: Number(ratio.toFixed(3)), cents });
     }
@@ -300,11 +300,11 @@ function mergePitchContours(
 
   rawPts.sort((a, b) => a.offsetRatio - b.offsetRatio);
 
-  // Downsample to at most 8 cleanly spaced contour control points
-  if (rawPts.length <= 8) return rawPts;
+  // Downsample to at most 16 cleanly spaced contour control points
+  if (rawPts.length <= 16) return rawPts;
   const out: PitchPoint[] = [];
-  for (let i = 0; i < 8; i++) {
-    const idx = Math.round((i / 7) * (rawPts.length - 1));
+  for (let i = 0; i < 16; i++) {
+    const idx = Math.round((i / 15) * (rawPts.length - 1));
     out.push(rawPts[idx]);
   }
   out[0].offsetRatio = 0;

@@ -92,3 +92,111 @@ export function evaluateNoteCentsAtRatio(note: VocalNote, ratio: number): number
   const vibWave = Math.sin(vibProgress * cycles * Math.PI * 2);
   return baseCents + vibWave * note.vibrato.depthCents * Math.max(0, envelope);
 }
+
+/**
+ * Returns true if any non-breath note contains a non-flat pitch contour (>= 1 cent).
+ */
+export function hasNonFlatPitchPoints(notes: VocalNote[]): boolean {
+  for (const n of notes) {
+    if (n.isBreath || !n.pitchPoints) continue;
+    for (const pt of n.pitchPoints) {
+      if (Number.isFinite(pt.cents) && Math.abs(pt.cents) >= 1) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+/**
+ * Bakes per-note relative pitchPoints into a continuous, strictly ascending
+ * [beat, cents] automation curve with zero-anchors around silent gaps so linear
+ * interpolation in Synthesizer V, OpenUTAU, and VOCALOID never smears across rests.
+ */
+export function bakePitchCurveCentsFromNotes(
+  notes: VocalNote[],
+  maxCents = 600
+): Array<{ beat: number; cents: number }> {
+  const sung = notes
+    .filter((n) => !n.isBreath && Number.isFinite(n.startBeat) && Number.isFinite(n.durationBeats) && n.durationBeats > 0)
+    .sort((a, b) => a.startBeat - b.startBeat);
+
+  if (sung.length === 0) {
+    return [
+      { beat: 0, cents: 0 },
+      { beat: 4, cents: 0 },
+    ];
+  }
+
+  const raw: Array<{ beat: number; cents: number }> = [];
+  const pushPoint = (beat: number, cents: number) => {
+    const b = Math.max(0, Number(beat.toFixed(4)));
+    const c = Math.max(-maxCents, Math.min(maxCents, Number(cents.toFixed(2))));
+    if (raw.length > 0 && Math.abs(raw[raw.length - 1].beat - b) < 0.0005) {
+      raw[raw.length - 1].cents = c;
+    } else if (raw.length > 0 && b < raw[raw.length - 1].beat) {
+      // Guard monotonic order against slight note overlaps
+      raw[raw.length - 1].cents = c;
+    } else {
+      raw.push({ beat: b, cents: c });
+    }
+  };
+
+  let prevEndBeat = -1;
+  for (let i = 0; i < sung.length; i++) {
+    const n = sung[i];
+    const nStart = Math.max(0, n.startBeat);
+    const nDur = Math.max(0.02, n.durationBeats);
+    const nEnd = nStart + nDur;
+
+    if (prevEndBeat < 0) {
+      pushPoint(0, 0);
+      if (nStart > 0.03) {
+        pushPoint(Math.max(0.001, nStart - 0.015), 0);
+      }
+    } else if (nStart - prevEndBeat > 0.04) {
+      pushPoint(prevEndBeat + 0.01, 0);
+      pushPoint(nStart - 0.01, 0);
+    }
+
+    const pts = (
+      n.pitchPoints && n.pitchPoints.length >= 2
+        ? [...n.pitchPoints]
+        : [
+            { offsetRatio: 0, cents: 0 },
+            { offsetRatio: 1, cents: 0 },
+          ]
+    )
+      .filter((p) => Number.isFinite(p.offsetRatio) && Number.isFinite(p.cents))
+      .sort((a, b) => a.offsetRatio - b.offsetRatio);
+
+    const safePts =
+      pts.length >= 2
+        ? pts
+        : [
+            { offsetRatio: 0, cents: 0 },
+            { offsetRatio: 1, cents: 0 },
+          ];
+
+    // Tiny edge nudge when notes butt right against each other preserves crisp step
+    const nextStart = i < sung.length - 1 ? Math.max(0, sung[i + 1].startBeat) : Infinity;
+    const isTouchingPrev = prevEndBeat >= 0 && Math.abs(nStart - prevEndBeat) <= 0.005;
+    const isTouchingNext = Math.abs(nextStart - nEnd) <= 0.005;
+    const startOffset = isTouchingPrev ? 0.002 : 0;
+    const endOffset = isTouchingNext ? -0.002 : 0;
+
+    for (const pt of safePts) {
+      const r = Math.max(0, Math.min(1, pt.offsetRatio));
+      let beat = nStart + r * nDur;
+      if (r <= 0.001) beat = Math.min(nEnd, nStart + startOffset);
+      else if (r >= 0.999) beat = Math.max(nStart + startOffset + 0.001, nEnd + endOffset);
+      pushPoint(beat, pt.cents);
+    }
+
+    prevEndBeat = Math.max(prevEndBeat, nEnd);
+  }
+
+  pushPoint(prevEndBeat + 0.02, 0);
+  return raw.length >= 2 ? raw : [{ beat: 0, cents: 0 }, { beat: 4, cents: 0 }];
+}
+

@@ -1,5 +1,10 @@
 import type { ArrangementProject, SongResolveResult } from '../types/studio';
-import type { FileDialogFilter } from '../types/desktop';
+import type {
+  FileDialogFilter,
+  StemSeparatorProgressEvent,
+  StemSeparatorSettings,
+  StemSeparatorStatus,
+} from '../types/desktop';
 
 export interface SaveOutputOptions {
   filename: string;
@@ -368,3 +373,78 @@ export async function fetchResolvedSongAudioBuffer(
   }
   return await resp.arrayBuffer();
 }
+
+export async function getDesktopStemSeparatorStatus(): Promise<StemSeparatorStatus | null> {
+  const api = typeof window !== 'undefined' ? window.vocastudioDesktop : undefined;
+  if (!api?.isDesktop || !api.getStemSeparatorStatus) return null;
+  return await api.getStemSeparatorStatus();
+}
+
+export async function saveDesktopStemSeparatorSettings(
+  patch: Partial<StemSeparatorSettings>
+): Promise<StemSeparatorStatus | null> {
+  const api = typeof window !== 'undefined' ? window.vocastudioDesktop : undefined;
+  if (!api?.isDesktop || !api.saveStemSeparatorSettings) return null;
+  return await api.saveStemSeparatorSettings(patch);
+}
+
+export async function pickDesktopStemSeparatorExecutable(): Promise<{
+  canceled: boolean;
+  filePath?: string;
+}> {
+  const api = typeof window !== 'undefined' ? window.vocastudioDesktop : undefined;
+  if (!api?.isDesktop || !api.pickStemSeparatorExecutable) {
+    return { canceled: true };
+  }
+  return await api.pickStemSeparatorExecutable();
+}
+
+export async function runDesktopStemSeparator(request: {
+  jobId: string;
+  fileName: string;
+  audioBuffer: ArrayBuffer;
+  onProgress?: (event: StemSeparatorProgressEvent) => void;
+}): Promise<
+  | { ok: true; wavBuffer: ArrayBuffer; toolUsed: string }
+  | { ok: false; error: string }
+> {
+  const api = typeof window !== 'undefined' ? window.vocastudioDesktop : undefined;
+  if (!api?.isDesktop || !api.runStemSeparator) {
+    return {
+      ok: false,
+      error: 'Local stem separator is available only in the VocaStudio Windows Desktop app.',
+    };
+  }
+  const unsubscribe =
+    api.onStemSeparatorProgress && request.onProgress
+      ? api.onStemSeparatorProgress((ev) => {
+          if (ev.jobId === request.jobId) {
+            request.onProgress?.(ev);
+          }
+        })
+      : null;
+  try {
+    const res = await api.runStemSeparator({
+      jobId: request.jobId,
+      fileName: request.fileName,
+      audioBytes: new Uint8Array(request.audioBuffer),
+    });
+    if (!res.ok) {
+      return { ok: false, error: res.error };
+    }
+    return {
+      ok: true,
+      wavBuffer: res.wavBytes.slice().buffer,
+      toolUsed: res.toolUsed,
+    };
+  } finally {
+    unsubscribe?.();
+  }
+}
+
+export async function cancelDesktopStemSeparator(jobId?: string): Promise<void> {
+  const api = typeof window !== 'undefined' ? window.vocastudioDesktop : undefined;
+  if (!api?.isDesktop || !api.cancelStemSeparator) return;
+  await api.cancelStemSeparator(jobId);
+}
+

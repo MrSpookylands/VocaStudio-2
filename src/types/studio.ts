@@ -78,6 +78,7 @@ export interface VocalNote {
   pitchPoints: PitchPoint[];
   evecTag?: EvecTag;
   expressionHint?: string;
+  placementOrigin?: 'exact-audio' | 'motif-adapted' | 'guide' | 'manual';
 }
 
 export interface AutomationPoint {
@@ -192,6 +193,30 @@ export interface LrcTimedLine {
   text: string;
 }
 
+export interface LyricSourceSummary {
+  source: string;
+  status: 'matched' | 'blocked' | 'empty' | 'error';
+  lineCount: number;
+  agreementPct?: number;
+  fullLyrics?: string;
+}
+
+export interface LyricDisputedLine {
+  lineIndex: number;
+  chosenText: string;
+  chosenSource: string;
+  alternatives: Array<{ source: string; text: string }>;
+}
+
+export interface LyricConsensusInfo {
+  sourcesChecked: number;
+  sourcesMatched: number;
+  agreementPct: number;
+  disputedCount: number;
+  sources: LyricSourceSummary[];
+  disputedLines: LyricDisputedLine[];
+}
+
 export interface SongResolveResult {
   input: string;
   providerId: string;
@@ -207,6 +232,7 @@ export interface SongResolveResult {
   syncedLyrics?: string | null;
   plainLyrics?: string | null;
   lrcLines: LrcTimedLine[];
+  lyricConsensus?: LyricConsensusInfo;
   directAudioUrl?: string | null;
   previewAudioUrl?: string | null;
   playableAudioProxyUrl?: string | null;

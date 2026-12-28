@@ -97,13 +97,16 @@ export function TopBar({
         <button
           type="button"
           onClick={() => onSelectTab('song-import')}
-          className={`whitespace-nowrap shrink-0 transition-colors cursor-pointer py-1 border-b-2 ${
+          className={`whitespace-nowrap shrink-0 transition-colors cursor-pointer py-1 border-b-2 flex items-center gap-1.5 ${
             activeTab === 'song-import'
               ? 'text-[#F1F5F9] border-[#38BDF8]'
               : 'text-[#94A3B8] border-transparent hover:text-[#F1F5F9]'
           }`}
         >
-          Song Import
+          <span>Song Import</span>
+          <span className="text-[9px] font-mono font-semibold text-[#FDE68A] uppercase tracking-wider">
+            BETA
+          </span>
         </button>
         <button
           type="button"

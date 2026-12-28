@@ -1,6 +1,7 @@
 import JSZip from 'jszip';
 import type { ArrangementProject, VocalNote } from '../types/studio';
 import {
+  bakePitchCurveCentsFromNotes,
   evaluateNoteCentsAtRatio,
   getTimeSignatureParts,
 } from './musicTheory';
@@ -41,6 +42,41 @@ function sanitizeCdata(str: string, fallback = 'la'): string {
     .replace(/]]>/g, '')
     .trim();
   return cleaned || fallback;
+}
+
+/**
+ * Resolves the vocal pitch deviation curve in cents for export.
+ * 1. Uses any existing pitch automation lane (pitchDeviation / pitd / pitchBend / pit)
+ *    if it contains meaningful non-zero edits, preserving user modifications verbatim.
+ * 2. Otherwise automatically bakes per-note pitchPoints from project.notes so copied
+ *    or preset vocal pitch contours are never dropped during export.
+ */
+function resolveExportPitchCurveCents(
+  project: ArrangementProject,
+  maxCents = 600
+): Array<{ beat: number; cents: number }> {
+  const pitchKeys = ['pitchdeviation', 'pitd', 'pitchbend', 'pit'];
+  const preferredLane =
+    project.lanes.find((l) => l.paramKey.toLowerCase() === 'pitchdeviation') ||
+    project.lanes.find((l) => pitchKeys.includes(l.paramKey.toLowerCase()));
+
+  if (preferredLane && preferredLane.points && preferredLane.points.length >= 2) {
+    const key = preferredLane.paramKey.toLowerCase();
+    const is14Bit = key === 'pitchbend' || key === 'pit';
+    const converted = preferredLane.points
+      .filter((pt) => Number.isFinite(pt.beat) && Number.isFinite(pt.value))
+      .sort((a, b) => a.beat - b.beat)
+      .map((pt) => ({
+        beat: Math.max(0, pt.beat),
+        cents: clamp(is14Bit ? (pt.value / 8191) * 400 : pt.value, -maxCents, maxCents),
+      }));
+
+    if (converted.some((pt) => Math.abs(pt.cents) >= 1)) {
+      return converted;
+    }
+  }
+
+  return bakePitchCurveCentsFromNotes(project.notes, maxCents);
 }
 
 export function triggerFileDownload(blob: Blob, filename: string): void {
@@ -399,6 +435,9 @@ export function buildSynthesizerVJson(project: ArrangementProject): string {
     return 'l aa';
   };
 
+  const resolvedPitchCurve = resolveExportPitchCurveCents(project, 600);
+  const hasExplicitPitchDelta = resolvedPitchCurve.some((pt) => Math.abs(pt.cents) >= 1);
+
   const minSvpDur = Math.round(0.04 * BL_PER_BEAT);
   let prevSvpEnd = 0;
   const svpNotes = sortedNotes.map((n, idx) => {
@@ -432,10 +471,10 @@ export function buildSynthesizerVJson(project: ArrangementProject): string {
       pitch: clamp(Math.round(n.midiPitch), 0, 127),
       detune: 0,
       attributes: {
-        tF0Left: 0.07,
-        tF0Right: 0.07,
-        dF0Left: 0.15,
-        dF0Right: 0.15,
+        tF0Left: hasExplicitPitchDelta ? 0.045 : 0.07,
+        tF0Right: hasExplicitPitchDelta ? 0.045 : 0.07,
+        dF0Left: hasExplicitPitchDelta ? 0.08 : 0.15,
+        dF0Right: hasExplicitPitchDelta ? 0.08 : 0.15,
         dF0Vbr: vibSemitones,
         dF0VbrMod: 1,
         fF0Vbr: clamp(n.vibrato.rateHz || 5.5, 1, 10),
@@ -493,6 +532,24 @@ export function buildSynthesizerVJson(project: ArrangementProject): string {
     return flat.length >= 2 ? flat : [0, fallback];
   };
 
+  const pitchDeltaPoints = (() => {
+    const deduped: Array<{ beatTick: number; value: number }> = [];
+    for (const pt of resolvedPitchCurve) {
+      const beatTick = Math.round(Math.max(0, pt.beat) * BL_PER_BEAT);
+      const val = Number(clamp(pt.cents, -600, 600).toFixed(4));
+      if (deduped.length > 0 && deduped[deduped.length - 1].beatTick === beatTick) {
+        deduped[deduped.length - 1].value = val;
+      } else {
+        deduped.push({ beatTick, value: val });
+      }
+    }
+    const flat: number[] = [];
+    for (const pt of deduped) {
+      flat.push(pt.beatTick, pt.value);
+    }
+    return flat.length >= 2 ? flat : [0, 0];
+  })();
+
   const svp = {
     version: 132,
     time: {
@@ -525,7 +582,7 @@ export function buildSynthesizerVJson(project: ArrangementProject): string {
           parameters: {
             pitchDelta: {
               mode: 'linear',
-              points: mapPoints('pitchDeviation', 0, 1, -400, 400),
+              points: pitchDeltaPoints,
             },
             vibratoEnv: { mode: 'linear', points: [0, 1] },
             loudness: {
@@ -855,6 +912,21 @@ export function buildOpenUtauUstxYaml(project: ArrangementProject): string {
     }
   }
 
+  // Backfill OpenUTAU pitd curve from note.pitchPoints if lane was empty/flat
+  const existingPitd = curveMap.get('pitd');
+  if (!existingPitd || existingPitd.every((p) => Math.abs(p.y) < 1)) {
+    const baked = resolveExportPitchCurveCents(project, 1200);
+    if (baked.some((p) => Math.abs(p.cents) >= 1)) {
+      curveMap.set(
+        'pitd',
+        baked.map((p) => ({
+          x: Math.max(0, Math.round(p.beat * PPQ)),
+          y: clamp(Math.round(p.cents), -1200, 1200),
+        }))
+      );
+    }
+  }
+
   const validCurves: Array<{ abbr: string; pts: Array<{ x: number; y: number }> }> = [];
   for (const abbr of ['dyn', 'pitd', 'tenc', 'brec', 'genc']) {
     const raw = curveMap.get(abbr);
@@ -1077,6 +1149,20 @@ export function buildVsqxXml(project: ArrangementProject): string {
     }
   }
 
+  const hasNonZeroVsqPitch = ccList.some((c) => c.id === 'P' && Math.abs(c.val) >= 10);
+  if (!hasNonZeroVsqPitch) {
+    const baked = resolveExportPitchCurveCents(project, 400);
+    if (baked.some((p) => Math.abs(p.cents) >= 1)) {
+      for (const p of baked) {
+        ccList.push({
+          t: clamp(Math.round(p.beat * PPQ), 0, playTime - 1),
+          id: 'P',
+          val: clamp(Math.round((p.cents / 400) * 8191), -8192, 8191),
+        });
+      }
+    }
+  }
+
   ccList.sort((a, b) => a.t - b.t || a.id.localeCompare(b.id));
 
   // Deduplicate identical (t, id) entries to satisfy strict VSQ4 parsers
@@ -1296,6 +1382,20 @@ export async function buildVocaloidVprBlob(
       const arr = controllersMap.get(mapped.name) || [];
       arr.push({ pos, value: mapped.value });
       controllersMap.set(mapped.name, arr);
+    }
+  }
+
+  const existingVprBend = controllersMap.get('PitchBend');
+  if (!existingVprBend || existingVprBend.every((e) => Math.abs(e.value) < 10)) {
+    const baked = resolveExportPitchCurveCents(project, 400);
+    if (baked.some((p) => Math.abs(p.cents) >= 1)) {
+      controllersMap.set(
+        'PitchBend',
+        baked.map((p) => ({
+          pos: Math.max(0, Math.round(p.beat * PPQ)),
+          value: clamp(Math.round((p.cents / 400) * 8191), -8192, 8191),
+        }))
+      );
     }
   }
 

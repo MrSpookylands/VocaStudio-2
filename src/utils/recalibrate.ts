@@ -16,7 +16,11 @@ import {
   type SynthLaneTemplate,
 } from '../data/synthProfiles';
 import { foldPitchToRange } from '../data/voicebanks';
-import { midiToNoteName } from './musicTheory';
+import {
+  bakePitchCurveCentsFromNotes,
+  hasNonFlatPitchPoints,
+  midiToNoteName,
+} from './musicTheory';
 import { adaptNotesForTargetSpec, getPhoneticTargetSpec } from './phonetics';
 
 type SemanticRole =
@@ -93,9 +97,30 @@ function convertLanePoints(
   const dstUpSpan = dstTmpl.max - dstTmpl.defaultValue;
   const dstDownSpan = dstTmpl.defaultValue - dstTmpl.min;
 
+  const srcKey = srcLane.paramKey.toLowerCase();
+  const dstKey = dstTmpl.paramKey.toLowerCase();
+  const srcRole = getSemanticRole(srcLane.paramKey);
+  const dstRole = getSemanticRole(dstTmpl.paramKey);
+  const isSrc14Bit = srcKey === 'pitchbend' || srcKey === 'pit';
+  const isDst14Bit = dstKey === 'pitchbend' || dstKey === 'pit';
+
   return [...srcLane.points]
     .sort((a, b) => a.beat - b.beat)
     .map((pt) => {
+      // Pitch lanes convert in exact physical units (cents <-> cents 1:1; cents <-> 14-bit @ PBS=4st=400c)
+      if (srcRole === 'pitch' && dstRole === 'pitch') {
+        const cents = isSrc14Bit ? (pt.value / 8191) * 400 : pt.value;
+        const mappedVal = clamp(
+          isDst14Bit ? (cents / 400) * 8191 : cents,
+          dstTmpl.min,
+          dstTmpl.max
+        );
+        return {
+          beat: Number(Math.max(0, pt.beat).toFixed(3)),
+          value: Number(mappedVal.toFixed(1)),
+        };
+      }
+
       const delta = pt.value - srcLane.defaultValue;
       let normalized = 0;
       if (delta > 0) {
@@ -103,13 +128,11 @@ function convertLanePoints(
       } else if (delta < 0) {
         normalized = delta / srcDownSpan;
       }
-      // Pitch deviation -> 14-bit pitch bend (±8191 scaled around PBS=4 semitones)
       let mappedVal =
         normalized >= 0
           ? dstTmpl.defaultValue + normalized * dstUpSpan
           : dstTmpl.defaultValue + normalized * dstDownSpan;
 
-      // Keep subtle conversion when mapping non-bipolar -> bipolar lanes
       mappedVal = clamp(mappedVal, dstTmpl.min, dstTmpl.max);
       return {
         beat: Number(Math.max(0, pt.beat).toFixed(2)),
@@ -277,7 +300,10 @@ export function recalibrateProjectForTarget(
         : 1.0;
 
     const isCopiedPitch = Boolean(
-      n.expressionHint && n.expressionHint.includes('Song Pitch Copy')
+      n.expressionHint &&
+        (n.expressionHint.includes('Exact Audio Pitch') ||
+          n.expressionHint.includes('Motif-Adapted') ||
+          n.expressionHint.includes('Song Pitch Copy'))
     );
     const nextVibDepth = isCopiedPitch
       ? Math.round(clamp(n.vibrato.depthCents, 0, 75))
@@ -296,10 +322,15 @@ export function recalibrateProjectForTarget(
       project.vocalStyle
     );
 
-    const copiedSuffix = isCopiedPitch
-      ? n.expressionHint?.includes('LRC')
-        ? ' · Song Pitch Copy · LRC'
-        : ' · Song Pitch Copy'
+    const copiedTag = n.expressionHint?.includes('Motif-Adapted')
+      ? ' · Motif-Adapted'
+      : n.expressionHint?.includes('Exact Audio Pitch')
+      ? ' · Exact Audio Pitch'
+      : isCopiedPitch
+      ? ' · Song Pitch Copy'
+      : '';
+    const copiedSuffix = copiedTag
+      ? `${copiedTag}${n.expressionHint?.includes('LRC') ? ' · LRC' : ''}`
       : '';
 
     return {
@@ -324,7 +355,7 @@ export function recalibrateProjectForTarget(
       exact ||
       project.lanes.find((l) => getSemanticRole(l.paramKey) === role);
 
-    const points =
+    let points =
       semanticSource && semanticSource.points.length >= 2
         ? convertLanePoints(semanticSource, dstTmpl)
         : synthesizeLaneFromNotes(
@@ -334,6 +365,27 @@ export function recalibrateProjectForTarget(
             project.vocalStyle,
             totalBeats
           );
+
+    // If a pitch lane is completely flat while notes carry real pitchPoints, bake them in.
+    if (
+      role === 'pitch' &&
+      hasNonFlatPitchPoints(calibratedNotes) &&
+      points.every((pt) => Math.abs(pt.value - dstTmpl.defaultValue) < 1)
+    ) {
+      const isDst14Bit =
+        dstTmpl.paramKey.toLowerCase() === 'pitchbend' ||
+        dstTmpl.paramKey.toLowerCase() === 'pit';
+      points = bakePitchCurveCentsFromNotes(calibratedNotes, 600).map((bp) => ({
+        beat: Number(Math.max(0, bp.beat).toFixed(3)),
+        value: Number(
+          clamp(
+            isDst14Bit ? (bp.cents / 400) * 8191 : bp.cents,
+            dstTmpl.min,
+            dstTmpl.max
+          ).toFixed(1)
+        ),
+      }));
+    }
 
     return {
       id: `${project.engine}-${dstTmpl.paramKey}`,

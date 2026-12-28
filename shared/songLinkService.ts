@@ -1,5 +1,11 @@
 import dns from 'node:dns/promises';
 import net from 'node:net';
+import {
+  applyConsensusToLrcLines,
+  reconcileLyricsConsensus,
+  type LyricConsensusInfo,
+  type LyricSourceAttempt,
+} from './lyricConsensus.ts';
 
 export interface ResolvedSongPayload {
   input: string;
@@ -16,6 +22,7 @@ export interface ResolvedSongPayload {
   syncedLyrics: string | null;
   plainLyrics: string | null;
   lrcLines: Array<{ startSec: number; endSec: number; text: string }>;
+  lyricConsensus?: LyricConsensusInfo;
   directAudioUrl: string | null;
   previewAudioUrl: string | null;
   playableAudioProxyUrl: string | null;
@@ -28,7 +35,7 @@ export interface ResolvedSongPayload {
 const REQUEST_TIMEOUT_MS = 8500;
 const MAX_METADATA_BYTES = 1024 * 1024 * 2; // 2 MB HTML/JSON cap (Genius pages can exceed 1 MB)
 const MAX_AUDIO_PROXY_BYTES = 15 * 1024 * 1024; // 15 MB audio stream cap
-const USER_AGENT = 'VocaStudio/1.7.9 (+https://vocastudio.app)';
+const USER_AGENT = 'VocaStudio/2.0.0 (+https://vocastudio.app)';
 
 interface ItunesTrackItem {
   previewUrl?: string;
@@ -774,8 +781,8 @@ async function searchAndFetchGeniusLyrics(
   return { lyrics: null, blocked: wasBlocked };
 }
 
-async function queryLyricsOvh(title: string, artist: string): Promise<string | null> {
-  if (!title || !artist) return null;
+async function queryLyricsOvh(title: string, artist: string): Promise<{ lyrics: string | null; status: 'matched' | 'empty' | 'error' }> {
+  if (!title || !artist) return { lyrics: null, status: 'empty' };
   try {
     const res = await safeFetchText(
       `https://api.lyrics.ovh/v1/${encodeURIComponent(artist)}/${encodeURIComponent(title)}`
@@ -784,13 +791,279 @@ async function queryLyricsOvh(title: string, artist: string): Promise<string | n
       const data = JSON.parse(res.text);
       const raw = typeof data?.lyrics === 'string' ? data.lyrics.trim() : '';
       if (raw.length >= 16) {
-        return raw.replace(/\r\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim();
+        return {
+          lyrics: raw
+            .replace(/\r\n/g, '\n')
+            .replace(/^Paroles de la chanson[^\n]*\n+/i, '')
+            .replace(/\n{3,}/g, '\n\n')
+            .trim(),
+          status: 'matched',
+        };
       }
+      return { lyrics: null, status: 'empty' };
     }
+    return { lyrics: null, status: 'empty' };
   } catch {
-    // Fallback exhausted
+    return { lyrics: null, status: 'error' };
   }
-  return null;
+}
+
+function slugifyAlphaNum(raw: string): string {
+  return raw
+    .toLowerCase()
+    .normalize('NFKD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/&/g, 'and')
+    .replace(/[^a-z0-9]+/g, '');
+}
+
+function slugifyHyphen(raw: string): string {
+  return raw
+    .toLowerCase()
+    .normalize('NFKD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/['’]/g, '')
+    .replace(/&/g, 'and')
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '');
+}
+
+function htmlFragmentToPlainLyrics(fragment: string): string | null {
+  const text = decodeHtmlEntities(
+    fragment
+      .replace(/<!--[\s\S]*?-->/g, '')
+      .replace(/<script\b[\s\S]*?<\/script>/gi, '')
+      .replace(/<style\b[\s\S]*?<\/style>/gi, '')
+      .replace(/<br\s*\/?>/gi, '\n')
+      .replace(/<\/(p|div|li|h[1-6])>/gi, '\n')
+      .replace(/<[^>]+>/g, '')
+  );
+  const cleaned = text
+    .split(/\r?\n/)
+    .map((l) => l.replace(/\s+/g, ' ').trim())
+    .filter((l) => l.length > 0 && !/^\[[^\]]{1,80}\]$/.test(l))
+    .join('\n')
+    .trim();
+  return cleaned.length >= 20 ? cleaned : null;
+}
+
+async function queryAzLyrics(
+  title: string,
+  artist: string
+): Promise<{ lyrics: string | null; status: 'matched' | 'blocked' | 'empty' | 'error' }> {
+  if (!title || !artist) return { lyrics: null, status: 'empty' };
+  const artistCandidates = [slugifyAlphaNum(artist)];
+  const strippedThe = slugifyAlphaNum(artist.replace(/^the\s+/i, ''));
+  if (strippedThe && strippedThe !== artistCandidates[0]) {
+    artistCandidates.push(strippedThe);
+  }
+  const titleSlug = slugifyAlphaNum(title);
+  if (!titleSlug) return { lyrics: null, status: 'empty' };
+
+  let sawBlocked = false;
+  for (const aSlug of artistCandidates) {
+    if (!aSlug) continue;
+    try {
+      const res = await safeFetchText(
+        `https://www.azlyrics.com/lyrics/${encodeURIComponent(aSlug)}/${encodeURIComponent(titleSlug)}.html`,
+        {
+          'User-Agent': BROWSER_USER_AGENT,
+          Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+          'Accept-Language': 'en-US,en;q=0.9',
+          Referer: 'https://www.azlyrics.com/',
+        },
+        MAX_METADATA_BYTES
+      );
+      if (
+        res.status === 403 ||
+        res.status === 429 ||
+        /cf-browser-verification|request\s+for\s+this\s+page\s+was\s+blocked/i.test(res.text)
+      ) {
+        sawBlocked = true;
+        continue;
+      }
+      if (!res.ok) continue;
+      const marker = '<!-- Usage of azlyrics.com content by any third-party lyrics provider is prohibited by our licensing agreement. Sorry about that. -->';
+      const markerIdx = res.text.indexOf(marker);
+      if (markerIdx !== -1) {
+        const after = res.text.slice(markerIdx + marker.length);
+        const endIdx = after.indexOf('</div>');
+        if (endIdx > 16) {
+          const parsed = htmlFragmentToPlainLyrics(after.slice(0, endIdx));
+          if (parsed) return { lyrics: parsed, status: 'matched' };
+        }
+      }
+    } catch {
+      return { lyrics: null, status: sawBlocked ? 'blocked' : 'error' };
+    }
+  }
+  return { lyrics: null, status: sawBlocked ? 'blocked' : 'empty' };
+}
+
+async function querySongLyrics(
+  title: string,
+  artist: string
+): Promise<{ lyrics: string | null; status: 'matched' | 'blocked' | 'empty' | 'error' }> {
+  if (!title || !artist) return { lyrics: null, status: 'empty' };
+  const aSlug = slugifyHyphen(artist);
+  const tSlug = slugifyHyphen(title);
+  if (!aSlug || !tSlug) return { lyrics: null, status: 'empty' };
+  try {
+    const res = await safeFetchText(
+      `https://www.songlyrics.com/${encodeURIComponent(aSlug)}/${encodeURIComponent(tSlug)}-lyrics/`,
+      {
+        'User-Agent': BROWSER_USER_AGENT,
+        Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+        'Accept-Language': 'en-US,en;q=0.9',
+        Referer: 'https://www.songlyrics.com/',
+      },
+      MAX_METADATA_BYTES
+    );
+    if (
+      res.status === 403 ||
+      res.status === 429 ||
+      /just a moment\.\.\.|cf-browser-verification|challenge-platform/i.test(res.text)
+    ) {
+      return { lyrics: null, status: 'blocked' };
+    }
+    if (!res.ok) return { lyrics: null, status: 'empty' };
+    const m = res.text.match(/<p\b[^>]*id=(["'])songLyricsDiv\1[^>]*>([\s\S]*?)<\/p>/i);
+    if (m && m[2]) {
+      const lower = m[2].toLowerCase();
+      if (lower.includes('we do not have the lyrics for') || lower.includes('sorry, we have no')) {
+        return { lyrics: null, status: 'empty' };
+      }
+      const parsed = htmlFragmentToPlainLyrics(m[2]);
+      if (parsed) return { lyrics: parsed, status: 'matched' };
+    }
+    return { lyrics: null, status: 'empty' };
+  } catch {
+    return { lyrics: null, status: 'error' };
+  }
+}
+
+async function fetchMultiSourceLyricsConsensus(
+  title: string,
+  artist: string,
+  durationSec?: number,
+  options?: {
+    directGeniusLyrics?: string | null;
+    directGeniusBlocked?: boolean;
+    prefetchedLrc?: Awaited<ReturnType<typeof queryLrclib>>;
+  }
+) {
+  const [geniusSettled, lrcSettled, azSettled, songLyricsSettled, ovhSettled] =
+    await Promise.allSettled([
+      options?.directGeniusLyrics
+        ? Promise.resolve({
+            lyrics: options.directGeniusLyrics,
+            blocked: false,
+            title,
+            artist,
+          })
+        : searchAndFetchGeniusLyrics(title, artist),
+      options?.prefetchedLrc
+        ? Promise.resolve(options.prefetchedLrc)
+        : queryLrclib(title, artist, durationSec),
+      queryAzLyrics(title, artist),
+      querySongLyrics(title, artist),
+      queryLyricsOvh(title, artist),
+    ]);
+
+  const geniusRes =
+    geniusSettled.status === 'fulfilled'
+      ? geniusSettled.value
+      : { lyrics: null, blocked: Boolean(options?.directGeniusBlocked), title: undefined, artist: undefined };
+  const lrcRes =
+    lrcSettled.status === 'fulfilled'
+      ? lrcSettled.value
+      : { syncedLyrics: null, plainLyrics: null, durationSec: undefined, title: undefined, artist: undefined, album: undefined, instrumental: false };
+  const azRes =
+    azSettled.status === 'fulfilled'
+      ? azSettled.value
+      : { lyrics: null, status: 'error' as const };
+  const slRes =
+    songLyricsSettled.status === 'fulfilled'
+      ? songLyricsSettled.value
+      : { lyrics: null, status: 'error' as const };
+  const ovhRes =
+    ovhSettled.status === 'fulfilled'
+      ? ovhSettled.value
+      : { lyrics: null, status: 'error' as const };
+
+  const lrcPlain =
+    lrcRes.plainLyrics ||
+    (lrcRes.syncedLyrics
+      ? parseLrcLinesServer(lrcRes.syncedLyrics, lrcRes.durationSec || durationSec)
+          .map((l) => l.text)
+          .join('\n')
+      : null);
+
+  const attempts: LyricSourceAttempt[] = [
+    {
+      source: 'Genius',
+      status: geniusRes.lyrics
+        ? 'matched'
+        : geniusRes.blocked || options?.directGeniusBlocked
+        ? 'blocked'
+        : geniusSettled.status === 'rejected'
+        ? 'error'
+        : 'empty',
+      text: geniusRes.lyrics,
+      priority: 4,
+      isEditorial: true,
+    },
+    {
+      source: 'AZLyrics',
+      status: azRes.status,
+      text: azRes.lyrics,
+      priority: 3,
+      isEditorial: true,
+    },
+    {
+      source: 'LRCLIB',
+      status: lrcPlain
+        ? 'matched'
+        : lrcSettled.status === 'rejected'
+        ? 'error'
+        : 'empty',
+      text: lrcPlain,
+      priority: 2,
+      isEditorial: false,
+    },
+    {
+      source: 'SongLyrics',
+      status: slRes.status,
+      text: slRes.lyrics,
+      priority: 2,
+      isEditorial: false,
+    },
+    {
+      source: 'lyrics.ovh',
+      status: ovhRes.status,
+      text: ovhRes.lyrics,
+      priority: 1,
+      isEditorial: false,
+    },
+  ];
+
+  const reconciled = reconcileLyricsConsensus(attempts);
+  const rawLrcLines = parseLrcLinesServer(
+    lrcRes.syncedLyrics,
+    lrcRes.durationSec || durationSec
+  );
+  const verifiedLrcLines = applyConsensusToLrcLines(
+    rawLrcLines,
+    reconciled.plainLyrics
+  );
+
+  return {
+    geniusRes,
+    lrcRes,
+    reconciled,
+    verifiedLrcLines,
+    geniusBlocked: Boolean(geniusRes.blocked || options?.directGeniusBlocked),
+  };
 }
 
 function extractMetaFromHtml(html: string): {
@@ -1257,47 +1530,44 @@ export async function resolveSongLinkOrQuery(params: {
     const resolvedTitle = preview.foundTitle || title;
     const resolvedArtist = preview.foundArtist || artist;
 
-    const [genius, lrc] = await Promise.all([
-      searchAndFetchGeniusLyrics(resolvedTitle, resolvedArtist),
-      queryLrclib(resolvedTitle, resolvedArtist, preview.durationSec),
-    ]);
+    const multi = await fetchMultiSourceLyricsConsensus(
+      resolvedTitle,
+      resolvedArtist,
+      preview.durationSec
+    );
+    const lrc = multi.lrcRes;
+    const finalPlainLyrics = multi.reconciled.plainLyrics;
+    const lyricsSource = multi.reconciled.lyricsSource;
+    const consensus = multi.reconciled.consensus;
 
-    let finalPlainLyrics = genius.lyrics || lrc.plainLyrics || null;
-    let lyricsSource: string | null = genius.lyrics
-      ? 'Genius'
-      : lrc.syncedLyrics || lrc.plainLyrics
-      ? 'LRCLIB'
-      : null;
-
-    if (!finalPlainLyrics && !lrc.syncedLyrics) {
-      const ovh = await queryLyricsOvh(resolvedTitle, resolvedArtist);
-      if (ovh) {
-        finalPlainLyrics = ovh;
-        lyricsSource = 'lyrics.ovh';
-      }
-    }
-
-    const finalTitle = lrc.title || genius.title || resolvedTitle;
-    const finalArtist = lrc.artist || genius.artist || resolvedArtist;
+    const finalTitle = lrc.title || multi.geniusRes.title || resolvedTitle;
+    const finalArtist = lrc.artist || multi.geniusRes.artist || resolvedArtist;
     const durationSec = lrc.durationSec || preview.durationSec;
     const previewUrl = preview.previewUrl;
+    const matchedSources = consensus.sources
+      .filter((s) => s.status === 'matched')
+      .map((s) => s.source);
     const matchedPlatforms = [
-      ...(genius.lyrics ? ['Genius'] : []),
-      ...(lrc.syncedLyrics || lrc.plainLyrics ? ['LRCLIB'] : []),
-      ...(lyricsSource === 'lyrics.ovh' ? ['lyrics.ovh'] : []),
+      ...matchedSources,
       ...(previewUrl ? ['Preview Stream'] : []),
       ...(preview.bpm ? ['Exact BPM'] : []),
     ];
 
     const noticeParts: string[] = [];
-    if (genius.lyrics) {
-      noticeParts.push('Lyrics extracted from Genius.com.');
-    } else if (genius.blocked && finalPlainLyrics) {
+    if (consensus.sourcesMatched >= 2) {
       noticeParts.push(
-        `Genius.com blocked this cloud IP; loaded lyrics from ${lyricsSource || 'fallback'}. (The desktop app fetches Genius.com directly from your PC.)`
+        `Cross-checked ${consensus.sourcesMatched} lyric sources (${consensus.agreementPct}% agreement${
+          consensus.disputedCount > 0 ? ` · ${consensus.disputedCount} lines with alternates` : ''
+        }).`
       );
-    } else if (finalPlainLyrics) {
-      noticeParts.push(`Lyrics matched via ${lyricsSource || 'LRCLIB'}.`);
+    } else if (consensus.sourcesMatched === 1) {
+      noticeParts.push(
+        `Lyrics loaded from ${matchedSources[0] || lyricsSource || 'single source'} (other sites unavailable or blocked).`
+      );
+    } else if (multi.geniusBlocked) {
+      noticeParts.push(
+        'Lyric sites blocked this cloud IP. The desktop app queries all lyric sites directly from your PC.'
+      );
     }
     if (preview.bpm) {
       noticeParts.push(`Exact tempo: ${preview.bpm} BPM${preview.musicalKey ? ` · ${preview.musicalKey}` : ''}.`);
@@ -1310,8 +1580,13 @@ export async function resolveSongLinkOrQuery(params: {
 
     return {
       input: rawQuery || `${artist} - ${title}`.trim(),
-      providerId: genius.lyrics ? 'genius' : 'lrclib',
-      providerName: genius.lyrics ? 'Genius + Catalog' : 'Catalog Search + LRCLIB',
+      providerId: matchedSources[0]?.toLowerCase() || 'catalog',
+      providerName:
+        consensus.sourcesMatched >= 2
+          ? `${consensus.sourcesMatched}-Site Lyric Consensus`
+          : matchedSources[0]
+          ? `${matchedSources[0]} + Catalog`
+          : 'Catalog Search',
       title: finalTitle || 'Unknown Track',
       artist: finalArtist || '',
       album: lrc.album || preview.album,
@@ -1321,7 +1596,8 @@ export async function resolveSongLinkOrQuery(params: {
       lyricsSource,
       syncedLyrics: lrc.syncedLyrics,
       plainLyrics: finalPlainLyrics,
-      lrcLines: parseLrcLinesServer(lrc.syncedLyrics, durationSec),
+      lrcLines: multi.verifiedLrcLines,
+      lyricConsensus: consensus,
       directAudioUrl: null,
       previewAudioUrl: previewUrl,
       playableAudioProxyUrl: previewUrl
@@ -1547,23 +1823,19 @@ export async function resolveSongLinkOrQuery(params: {
   title = cleanedFinal.title;
   artist = cleanedFinal.artist;
 
-  const [catalogPreview, lrc, searchedGenius] = await Promise.all([
+  const [catalogPreview, multi] = await Promise.all([
     lookupCatalogPreview(title, artist, deezerId, itunesId, spotifyId),
-    queryLrclib(title, artist, durationSec),
-    directGeniusLyrics
-      ? Promise.resolve({ lyrics: directGeniusLyrics, blocked: false })
-      : searchAndFetchGeniusLyrics(title, artist),
+    fetchMultiSourceLyricsConsensus(title, artist, durationSec, {
+      directGeniusLyrics,
+      directGeniusBlocked: geniusWasBlocked,
+    }),
   ]);
 
-  if (searchedGenius.blocked) geniusWasBlocked = true;
-
-  let finalPlainLyrics = directGeniusLyrics || searchedGenius.lyrics || lrc.plainLyrics || null;
-  let lyricsSource: string | null =
-    directGeniusLyrics || searchedGenius.lyrics
-      ? 'Genius'
-      : lrc.syncedLyrics || lrc.plainLyrics
-      ? 'LRCLIB'
-      : null;
+  const lrc = multi.lrcRes;
+  const finalPlainLyrics = multi.reconciled.plainLyrics;
+  const lyricsSource = multi.reconciled.lyricsSource;
+  const consensus = multi.reconciled.consensus;
+  if (multi.geniusBlocked) geniusWasBlocked = true;
 
   const finalTitle = lrc.title || catalogPreview.foundTitle || title || 'Resolved Track';
   const finalArtist = lrc.artist || catalogPreview.foundArtist || artist || '';
@@ -1571,30 +1843,27 @@ export async function resolveSongLinkOrQuery(params: {
   const previewUrl = catalogPreview.previewUrl;
   const chosenAudio = directAudioUrl || previewUrl;
 
-  if (!finalPlainLyrics && !lrc.syncedLyrics && finalTitle) {
-    const ovh = await queryLyricsOvh(finalTitle, finalArtist);
-    if (ovh) {
-      finalPlainLyrics = ovh;
-      lyricsSource = 'lyrics.ovh';
-    }
-  }
-
-  if (directGeniusLyrics || searchedGenius.lyrics) {
-    matchedPlatforms.add('Genius');
-  }
-  if (lrc.syncedLyrics || lrc.plainLyrics) {
-    matchedPlatforms.add('LRCLIB');
+  for (const s of consensus.sources) {
+    if (s.status === 'matched') matchedPlatforms.add(s.source);
   }
   if (catalogPreview.bpm) {
     matchedPlatforms.add('Exact BPM');
   }
 
   const noticeParts: string[] = [];
-  if (directGeniusLyrics || searchedGenius.lyrics) {
-    noticeParts.push('Lyrics extracted from Genius.com.');
-  } else if (geniusWasBlocked && finalPlainLyrics) {
+  if (consensus.sourcesMatched >= 2) {
     noticeParts.push(
-      `Genius.com blocked this cloud IP; loaded lyrics from ${lyricsSource || 'fallback'}. (The desktop app fetches Genius.com directly from your PC.)`
+      `Cross-checked ${consensus.sourcesMatched} lyric sources (${consensus.agreementPct}% agreement${
+        consensus.disputedCount > 0 ? ` · ${consensus.disputedCount} lines with alternates` : ''
+      }).`
+    );
+  } else if (consensus.sourcesMatched === 1) {
+    noticeParts.push(
+      `Lyrics loaded from ${lyricsSource || 'single source'} (other sites unavailable or blocked).`
+    );
+  } else if (geniusWasBlocked) {
+    noticeParts.push(
+      'Lyric sites blocked this cloud IP. The desktop app queries all lyric sites directly from your PC.'
     );
   }
   if (catalogPreview.bpm) {
@@ -1623,7 +1892,8 @@ export async function resolveSongLinkOrQuery(params: {
     lyricsSource,
     syncedLyrics: lrc.syncedLyrics,
     plainLyrics: finalPlainLyrics,
-    lrcLines: parseLrcLinesServer(lrc.syncedLyrics, finalDuration),
+    lrcLines: multi.verifiedLrcLines,
+    lyricConsensus: consensus,
     directAudioUrl,
     previewAudioUrl: previewUrl,
     playableAudioProxyUrl: chosenAudio

@@ -3,7 +3,7 @@ import { contextBridge, ipcRenderer, type IpcRendererEvent } from 'electron';
 contextBridge.exposeInMainWorld('vocastudioDesktop', {
   isDesktop: true,
   platform: process.platform,
-  appVersion: process.env.npm_package_version || '1.7.9',
+  appVersion: process.env.npm_package_version || '2.0.0',
   resolveSongLink: (params: {
     url?: string;
     query?: string;
@@ -32,6 +32,22 @@ contextBridge.exposeInMainWorld('vocastudioDesktop', {
     ipcRenderer.invoke('vocastudio:updater-save-settings', patch),
   skipUpdateVersion: (version: string | null) =>
     ipcRenderer.invoke('vocastudio:updater-skip-version', version),
+  getStemSeparatorStatus: () =>
+    ipcRenderer.invoke('vocastudio:separator-status'),
+  saveStemSeparatorSettings: (patch: unknown) =>
+    ipcRenderer.invoke('vocastudio:separator-save-settings', patch),
+  pickStemSeparatorExecutable: () =>
+    ipcRenderer.invoke('vocastudio:separator-pick-exe'),
+  runStemSeparator: (request: { jobId: string; fileName: string; audioBytes: Uint8Array }) =>
+    ipcRenderer.invoke('vocastudio:separator-run', request),
+  cancelStemSeparator: (jobId?: string) =>
+    ipcRenderer.invoke('vocastudio:separator-cancel', jobId),
+  onStemSeparatorProgress: (cb: (event: unknown) => void) => {
+    const handler = (_event: IpcRendererEvent, payload: unknown) => cb(payload);
+    ipcRenderer.on('vocastudio:separator-progress', handler);
+    return () =>
+      ipcRenderer.removeListener('vocastudio:separator-progress', handler);
+  },
   onUpdaterStateChanged: (cb: (state: unknown) => void) => {
     const handler = (_event: IpcRendererEvent, state: unknown) => cb(state);
     ipcRenderer.on('vocastudio:updater-state-changed', handler);

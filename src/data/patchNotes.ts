@@ -2,6 +2,22 @@ import type { PatchNoteEntry } from '../types/studio';
 
 export const PATCH_NOTES: PatchNoteEntry[] = [
   {
+    version: '2.0.0',
+    date: 'Dec 22, 2026',
+    title: 'Rebuilt pYIN + Viterbi Vocal Pitch Engine (BETA), Multi-Site Lyric Consensus & Full-Lyric Preservation',
+    summary:
+      'Major pure-DSP overhaul of Song Import and Copy Vocal Pitch: replaced greedy per-frame YIN with a multi-candidate pYIN + global Viterbi melody decoder with non-destructive dropout bridging, added parallel 5-site lyric consensus for accented vocals, removed all intro-skipping so every song starts at line 1 word 1, added a built-in waveform & pitch preview modal before apply, marked Song Import tools as BETA, and fixed the Windows x64 VST3 GitHub Actions build.',
+    changes: [
+      'Rebuilt the vocal pitch extractor from the ground up with stereo Mid/Side 240 Hz crossover isolation, percussive transient suppression, multi-candidate probabilistic YIN (10 ms hop), and global Viterbi HMM melody decoding (zero octave-flip lock and zero flat-line clamping).',
+      'Added cached frame-level re-segmentation so adjusting Dropout Bridge (default 200 ms), Note Stability, Min Note Length, or Octave Shift updates sustained note blocks instantly without re-decoding audio.',
+      'Added parallel 5-site lyric consensus (Genius, AZLyrics, LRCLIB, SongLyrics, lyrics.ovh) with Needleman-Wunsch line alignment, word-level majority voting, editorial tie-breaking, and a disputed-line source switcher to fix accented or regional mishearings while keeping LRCLIB timestamps intact.',
+      'Removed all intro-skipping, lead-jump shifting, and lyric slicing so 100% of imported lyrics remain from line 1, word 1. Exact preview audio notes anchor onto the matched chorus window while surrounding verses and outro keep their exact LRC windows with melodic motif-adapted contours.',
+      'Added a built-in Waveform & Pitch Preview modal (BETA) with high-DPI waveform + continuous Viterbi F0 trace + sustained note blocks, Web Audio A/B audition (Original / Pitch Guide / Both), live tuning sliders, and quick Merge, Split, Octave, and Delete edits before applying.',
+      'Added clear BETA tags across Song Import, the pYIN Pitch Extractor, Copy Vocal Pitch, Match Lyrics & Pitch, and the Pitch Preview modal while development continues.',
+      'Fixed the GitHub Actions Windows x64 VocaStudio.vst3 build by cloning Steinberg VST3 SDK v3.7.12 into a short temp directory with recursive submodules and retry, updating CMake SMTG flags (SMTG_ENABLE_VSTGUI_SUPPORT=OFF, SMTG_CREATE_MODULE_INFO=OFF, static CRT, /utf-8), syncing moduleinfo.json and version.h to 2.0.0, and using recursive bundle discovery.',
+    ],
+  },
+  {
     version: '1.7.9',
     date: 'Dec 20, 2026',
     title: 'Windows Updater Handshake & Relaunch Fix',
