@@ -257,7 +257,69 @@ export function findBestLrcWindowForPreview(
   return bestMatch;
 }
 
-function mergePitchContours(
+function interpCentsAtRatio(pts: PitchPoint[], ratio: number): number {
+  if (pts.length === 0) return 0;
+  if (ratio <= pts[0].offsetRatio) return pts[0].cents;
+  if (ratio >= pts[pts.length - 1].offsetRatio) return pts[pts.length - 1].cents;
+  for (let i = 1; i < pts.length; i++) {
+    const a = pts[i - 1];
+    const b = pts[i];
+    if (ratio <= b.offsetRatio) {
+      const span = Math.max(1e-6, b.offsetRatio - a.offsetRatio);
+      const t = (ratio - a.offsetRatio) / span;
+      return a.cents + (b.cents - a.cents) * t;
+    }
+  }
+  return pts[pts.length - 1].cents;
+}
+
+/**
+ * Slices a note's pitch bend contour cleanly over [startRatio, endRatio]
+ * and remaps the extracted slice to [0..1] without losing scoops, slides, or vibrato.
+ */
+export function slicePitchContour(
+  points: PitchPoint[] | undefined,
+  startRatio: number,
+  endRatio: number
+): PitchPoint[] {
+  const s = Math.max(0, Math.min(1, startRatio));
+  const e = Math.max(s + 0.001, Math.min(1, endRatio));
+  const span = e - s;
+  if (!points || points.length < 2) {
+    return [
+      { offsetRatio: 0, cents: 0 },
+      { offsetRatio: 1, cents: 0 },
+    ];
+  }
+  const sorted = [...points]
+    .filter((p) => Number.isFinite(p.offsetRatio) && Number.isFinite(p.cents))
+    .sort((a, b) => a.offsetRatio - b.offsetRatio);
+  if (sorted.length < 2) {
+    return [
+      { offsetRatio: 0, cents: 0 },
+      { offsetRatio: 1, cents: 0 },
+    ];
+  }
+
+  const out: PitchPoint[] = [
+    { offsetRatio: 0, cents: Math.round(Math.max(-240, Math.min(240, interpCentsAtRatio(sorted, s)))) },
+  ];
+  for (const pt of sorted) {
+    if (pt.offsetRatio > s + 0.002 && pt.offsetRatio < e - 0.002) {
+      out.push({
+        offsetRatio: Number(((pt.offsetRatio - s) / span).toFixed(3)),
+        cents: Math.round(Math.max(-240, Math.min(240, pt.cents))),
+      });
+    }
+  }
+  out.push({
+    offsetRatio: 1,
+    cents: Math.round(Math.max(-240, Math.min(240, interpCentsAtRatio(sorted, e)))),
+  });
+  return out;
+}
+
+export function mergePitchContours(
   group: ExtractedPitchNote[],
   dominantMidi: number
 ): PitchPoint[] {
@@ -300,11 +362,11 @@ function mergePitchContours(
 
   rawPts.sort((a, b) => a.offsetRatio - b.offsetRatio);
 
-  // Downsample to at most 16 cleanly spaced contour control points
-  if (rawPts.length <= 16) return rawPts;
+  // Downsample to at most 24 cleanly spaced contour control points
+  if (rawPts.length <= 24) return rawPts;
   const out: PitchPoint[] = [];
-  for (let i = 0; i < 16; i++) {
-    const idx = Math.round((i / 15) * (rawPts.length - 1));
+  for (let i = 0; i < 24; i++) {
+    const idx = Math.round((i / 23) * (rawPts.length - 1));
     out.push(rawPts[idx]);
   }
   out[0].offsetRatio = 0;
@@ -487,11 +549,7 @@ export function alignLineTokensToPitchNotes(
         pitchPoints:
           count === 1
             ? base.pitchPoints
-            : [
-                { offsetRatio: 0, cents: s === 0 ? -10 : 0 },
-                { offsetRatio: 0.35, cents: 0 },
-                { offsetRatio: 1, cents: 0 },
-              ],
+            : slicePitchContour(base.pitchPoints, s / count, (s + 1) / count),
         vibrato:
           s === count - 1
             ? { ...base.vibrato }

@@ -10,7 +10,7 @@
  *   5. Vocal-Band Harmonic & Formant Soft-Mask + COLA Overlap-Add iSTFT
  */
 
-export type VocalIsolationEngine = 'deep-dsp' | 'fast-dsp' | 'local-stem';
+export type VocalIsolationEngine = 'max-dsp' | 'deep-dsp' | 'fast-dsp' | 'local-stem';
 
 export interface VocalIsolationMeta {
   engine: VocalIsolationEngine;
@@ -20,11 +20,12 @@ export interface VocalIsolationMeta {
   elapsedMs: number;
   isStereoSource: boolean;
   usedRepetSim: boolean;
+  usedChordSuppress?: boolean;
 }
 
 export interface VocalIsolationOptions {
   engine?: VocalIsolationEngine;
-  /** 0 (gentle, preserves maximum vocal warmth) to 100 (aggressive background cut). Default: 68. */
+  /** 0 (gentle, preserves maximum vocal warmth) to 100 (aggressive background cut). Default: 72. */
   strength?: number;
   onStage?: (stage: string, pct: number) => void;
   shouldAbort?: () => boolean;
@@ -32,6 +33,8 @@ export interface VocalIsolationOptions {
 
 export interface VocalIsolationResult {
   isolatedVocal: Float32Array;
+  /** Phase-aligned residual background (original mix minus unnormalized isolated vocal) for A/B/C audition. */
+  removedBacking?: Float32Array;
   sampleRate: number;
   meta: VocalIsolationMeta;
 }
@@ -294,8 +297,20 @@ export async function separateVocalFromMix(
   options: VocalIsolationOptions = {}
 ): Promise<VocalIsolationResult> {
   const startMs = Date.now();
-  const engine: VocalIsolationEngine = options.engine === 'fast-dsp' ? 'fast-dsp' : 'deep-dsp';
-  const strength = Math.max(0, Math.min(100, options.strength ?? 68));
+  const engine: VocalIsolationEngine =
+    options.engine === 'fast-dsp'
+      ? 'fast-dsp'
+      : options.engine === 'max-dsp'
+      ? 'max-dsp'
+      : 'deep-dsp';
+  const isMaxDsp = engine === 'max-dsp';
+  const engineLabel =
+    engine === 'max-dsp'
+      ? 'Maximum Isolation'
+      : engine === 'fast-dsp'
+      ? 'Fast DSP'
+      : 'Deep DSP Isolation';
+  const strength = Math.max(0, Math.min(100, options.strength ?? (isMaxDsp ? 76 : 68)));
   const normStrength = strength / 100;
   const report = (stage: string, pct: number) => {
     options.onStage?.(stage, Math.max(0, Math.min(100, Math.round(pct))));
@@ -328,15 +343,17 @@ export async function separateVocalFromMix(
   if (totalSamples < FFT_SIZE) {
     return {
       isolatedVocal: rawMonoInput,
+      removedBacking: new Float32Array(totalSamples),
       sampleRate: sr,
       meta: {
         engine,
-        engineLabel: engine === 'fast-dsp' ? 'Fast DSP' : 'Deep DSP Isolation',
+        engineLabel,
         strength,
         suppressionDb: 0,
         elapsedMs: Date.now() - startMs,
         isStereoSource,
         usedRepetSim: false,
+        usedChordSuppress: false,
       },
     };
   }
@@ -365,8 +382,10 @@ export async function separateVocalFromMix(
       : 'Computing high-resolution STFT spectrogram',
     12
   );
-  const azExp = 0.8 + normStrength * 1.55; // 0.8 (gentle) to 2.35 (aggressive)
-  const azFloor = isStereoSource ? Math.max(0.02, 0.14 - normStrength * 0.11) : 1.0;
+  const azExp = (isMaxDsp ? 1.1 : 0.85) + normStrength * (isMaxDsp ? 1.85 : 1.55);
+  const azFloor = isStereoSource
+    ? Math.max(isMaxDsp ? 0.012 : 0.02, (isMaxDsp ? 0.1 : 0.14) - normStrength * 0.11)
+    : 1.0;
 
   for (let t = 0; t < frameCount; t++) {
     if (t > 0 && t % 120 === 0) {
@@ -438,25 +457,27 @@ export async function separateVocalFromMix(
 
   // Stage 2: 2D Median HPSS (separates drums, kicks, snares, hats from harmonic vocals)
   const workingMag = new Float32Array(postAzMag);
-  const runDeepStages = engine === 'deep-dsp' && frameCount >= 8;
+  const runDeepStages = (engine === 'deep-dsp' || engine === 'max-dsp') && frameCount >= 8;
+  let usedChordSuppress = false;
 
   if (runDeepStages) {
     checkAbort();
-    report('Removing drums & percussive transients (HPSS)', 34);
-    const hKernel = 11; // ~255 ms time median preserves rapid sung notes while erasing drum bursts
-    const pKernel = 13; // ~140 Hz frequency median detects broadband percussive hits
+    report('Removing drums & percussive transients (HPSS)', 32);
+    // Slightly tighter time median preserves rapid sung runs and wide vibrato while removing bursts
+    const hKernel = isMaxDsp ? 7 : 11;
+    const pKernel = isMaxDsp ? 15 : 13;
     const hHalf = hKernel >> 1;
     const pHalf = pKernel >> 1;
     const scratch = new Float32Array(Math.max(hKernel, pKernel));
     const harmMag = new Float32Array(frameCount * activeBins);
     const percMag = new Float32Array(frameCount * activeBins);
-    const percBias = 0.8 + normStrength * 0.65; // Stronger cuts more snare/hat bleed
+    const percBias = (isMaxDsp ? 0.92 : 0.8) + normStrength * 0.72;
 
     // Horizontal median (harmonic)
     for (let k = 0; k < activeBins; k++) {
       if (k > 0 && k % 96 === 0) {
         checkAbort();
-        report('Removing drums & percussive transients (HPSS)', 34 + (k / activeBins) * 10);
+        report('Removing drums & percussive transients (HPSS)', 32 + (k / activeBins) * 8);
         await yieldTick();
       }
       for (let t = 0; t < frameCount; t++) {
@@ -474,7 +495,7 @@ export async function separateVocalFromMix(
     for (let t = 0; t < frameCount; t++) {
       if (t > 0 && t % 120 === 0) {
         checkAbort();
-        report('Removing drums & percussive transients (HPSS)', 44 + (t / frameCount) * 8);
+        report('Removing drums & percussive transients (HPSS)', 40 + (t / frameCount) * 7);
         await yieldTick();
       }
       const rowOff = t * activeBins;
@@ -490,17 +511,64 @@ export async function separateVocalFromMix(
         percMag[rowOff + k] = pVal;
         const hPow = hVal * hVal;
         const pPow = pVal * pVal;
-        const hMask = Math.max(0.06, hPow / (hPow + pPow + EPS));
+        const hMask = Math.max(isMaxDsp ? 0.035 : 0.06, hPow / (hPow + pPow + EPS));
         workingMag[rowOff + k] *= hMask;
         maskBuf[rowOff + k] *= hMask;
       }
     }
+
+    // Stage 2b (Maximum Isolation): Long-horizon steady-chord bed attenuation.
+    // Sustained guitars/pads/organs stay locked at identical bins across ~900ms+ with dense
+    // adjacent chord energy, while lead vocal melodies change notes or show sharp sparse peaks.
+    if (isMaxDsp && frameCount >= 44) {
+      checkAbort();
+      report('Suppressing steady synth pads & chord beds', 48);
+      usedChordSuppress = true;
+      const longKernel = 41; // ~950 ms steady-chord tracker (preserves held 0.5–0.9s vocal notes)
+      const longHalf = longKernel >> 1;
+      const longScratch = new Float32Array(longKernel);
+      const chordBins = Math.min(activeBins, Math.ceil(3600 / hzPerBin));
+      const chordGain = 0.26 + normStrength * 0.36;
+
+      for (let k = 0; k < chordBins; k++) {
+        const hz = k * hzPerBin;
+        if (hz < 95) continue;
+        if (k > 0 && k % 80 === 0) {
+          checkAbort();
+          report('Suppressing steady synth pads & chord beds', 48 + (k / chordBins) * 6);
+          await yieldTick();
+        }
+        for (let t = 0; t < frameCount; t++) {
+          let count = 0;
+          const t0 = Math.max(0, t - longHalf);
+          const t1 = Math.min(frameCount - 1, t + longHalf);
+          for (let tt = t0; tt <= t1; tt++) {
+            longScratch[count++] = workingMag[tt * activeBins + k];
+          }
+          const steadyEst = medianOfBuffer(longScratch, count);
+          const cur = workingMag[t * activeBins + k];
+          if (cur <= EPS || steadyEst <= EPS) continue;
+          const droneRatio = Math.min(1, steadyEst / (cur + EPS));
+          if (droneRatio > 0.68) {
+            // Protect sharp isolated vocal harmonics vs flatter chord clusters
+            const prevBin = k > 0 ? workingMag[t * activeBins + (k - 1)] : 0;
+            const nextBin = k < chordBins - 1 ? workingMag[t * activeBins + (k + 1)] : 0;
+            const spectralMod = Math.abs(cur - 0.5 * (prevBin + nextBin)) / (cur + EPS);
+            const modProtection = Math.max(0.28, Math.min(1, 1 - spectralMod * 0.72));
+            const bandScale = hz < 1400 ? 1.0 : 0.65;
+            const cut = chordGain * bandScale * modProtection * Math.pow((droneRatio - 0.62) / 0.38, 1.45);
+            const cMask = Math.max(0.32, Math.min(1, 1 - cut));
+            workingMag[t * activeBins + k] *= cMask;
+            maskBuf[t * activeBins + k] *= cMask;
+          }
+        }
+      }
+    }
   }
 
-  // Stage 3: REPET-SIM (Similarity-Based Repeating Pattern Extraction)
-  // Cancels repeating centered guitars, synths, keys, and basslines while leaving
-  // the changing vocal melody & lyrics untouched. Runs on stereo mixes AND on dense
-  // centered mixes (detected via log-band occupancy) while skipping dry mono acapella.
+  // Stage 3: Preview-Safe REPET-SIM (Similarity-Based Repeating Pattern Extraction)
+  // Cancels repeating centered guitars, synths, keys, and basslines while guarding
+  // repeated chorus vocal lines from self-cancellation on 30-second streaming previews.
   const minFramesForRepet = Math.ceil((3.2 * sr) / HOP_SIZE);
   const numBands = 64;
   const features =
@@ -512,16 +580,17 @@ export async function separateVocalFromMix(
   let usedRepetSim = false;
   if (runDeepStages && features && frameCount >= minFramesForRepet && isDenseMix) {
     checkAbort();
-    report('Subtracting repeating guitars, synths & keys (REPET-SIM)', 54);
+    report('Subtracting repeating guitars, synths & keys (REPET-SIM)', 55);
     usedRepetSim = true;
 
-    const minSepFrames = Math.max(24, Math.round((1.5 * sr) / HOP_SIZE));
-    const maxK = Math.min(7, Math.max(3, Math.floor(frameCount / 60)));
-    // Subsample candidate search slightly on very long tracks (> 45s) to stay comfortably within 30–90s
-    const candStep = frameCount > 1800 ? 3 : frameCount > 1000 ? 2 : 1;
+    const minSepFrames = Math.max(28, Math.round(((isMaxDsp ? 2.2 : 1.6) * sr) / HOP_SIZE));
+    const maxK = Math.min(isMaxDsp ? 11 : 7, Math.max(3, Math.floor(frameCount / 55)));
+    const candStep = isMaxDsp
+      ? frameCount > 2400 ? 2 : 1
+      : frameCount > 1800 ? 3 : frameCount > 1000 ? 2 : 1;
 
-    const repetGain = (isStereoSource ? 0.45 : 0.4) + normStrength * 0.72; // 0.40..1.17
-    const repetFloor = Math.max(isStereoSource ? 0.06 : 0.11, 0.22 - normStrength * 0.14);
+    const repetGain = (isStereoSource ? (isMaxDsp ? 0.58 : 0.48) : 0.42) + normStrength * (isMaxDsp ? 0.8 : 0.7);
+    const repetFloor = Math.max(isStereoSource ? (isMaxDsp ? 0.04 : 0.06) : 0.11, 0.22 - normStrength * 0.15);
     const medScratch = new Float32Array(maxK);
     const repetMaskRow = new Float32Array(activeBins);
     const topSims = new Float32Array(maxK);
@@ -529,16 +598,16 @@ export async function separateVocalFromMix(
 
     // Apply REPET-SIM across vocal + accompaniment range (<= 4800 Hz)
     const repetBins = Math.min(activeBins, Math.ceil(4800 / hzPerBin));
-    const simStride = 1; // Evaluate every frame for smooth, wobble-free vocal extraction
+    const vocalLoBin = Math.max(1, Math.floor(260 / hzPerBin));
+    const vocalHiBin = Math.min(repetBins - 1, Math.ceil(3200 / hzPerBin));
 
-    for (let t = 0; t < frameCount; t += simStride) {
+    for (let t = 0; t < frameCount; t++) {
       if (t > 0 && t % 80 === 0) {
         checkAbort();
-        report('Subtracting repeating guitars, synths & keys (REPET-SIM)', 54 + (t / frameCount) * 20);
+        report('Subtracting repeating guitars, synths & keys (REPET-SIM)', 55 + (t / frameCount) * 20);
         await yieldTick();
       }
 
-      // Find top K non-adjacent similar frames
       let found = 0;
       for (let m = 0; m < maxK; m++) {
         topSims[m] = -1;
@@ -552,7 +621,6 @@ export async function separateVocalFromMix(
         for (let b = 0; b < numBands; b++) {
           dot += features[fOff + b] * features[cOff + b];
         }
-        // Maintain top K
         if (found < maxK || dot > topSims[maxK - 1]) {
           let insertPos = found < maxK ? found : maxK - 1;
           while (insertPos > 0 && topSims[insertPos - 1] < dot) {
@@ -571,10 +639,23 @@ export async function separateVocalFromMix(
       const rowOff = t * activeBins;
       if (found < 2) continue;
 
-      // Only trust similarity strongly when true repeating background exists
-      const avgSim =
-        topSims.slice(0, found).reduce((a, b) => a + Math.max(0, b), 0) / found;
-      const simConfidence = avgSim < 0.45 ? 0.35 : Math.min(1, (avgSim - 0.3) / 0.55);
+      let simSum = 0;
+      for (let m = 0; m < found; m++) simSum += Math.max(0, topSims[m]);
+      const avgSim = simSum / found;
+      // Preview-safe gate: avoid erasing lead hooks when similarity is weak
+      const simConfidence = avgSim < 0.5 ? 0.2 : Math.min(1, (avgSim - 0.36) / 0.52);
+
+      // Vocal crest factor guard: dry lead vocal harmonics create sharp sparse peaks vs flat accompaniment noise
+      let vSum = EPS;
+      let vPeak = 0;
+      for (let k = vocalLoBin; k <= vocalHiBin; k++) {
+        const v = workingMag[rowOff + k];
+        vSum += v;
+        if (v > vPeak) vPeak = v;
+      }
+      const vMean = vSum / Math.max(1, vocalHiBin - vocalLoBin + 1);
+      const crest = vPeak / Math.max(EPS, vMean);
+      const peakProtect = crest > 6.5 ? 0.72 : 1.0;
 
       for (let k = 0; k < repetBins; k++) {
         for (let m = 0; m < found; m++) {
@@ -587,7 +668,7 @@ export async function separateVocalFromMix(
           continue;
         }
         const ratio = Math.min(1, bgEstimate / (cur + EPS));
-        const sub = repetGain * simConfidence * Math.pow(ratio, 1.35);
+        const sub = repetGain * simConfidence * peakProtect * Math.pow(ratio, 1.32);
         repetMaskRow[k] = Math.max(repetFloor, Math.min(1, 1 - sub));
       }
 
@@ -603,17 +684,28 @@ export async function separateVocalFromMix(
     }
   }
 
-  // Stage 4: Adaptive STFT Dereverberation (late echo / hall tail suppression)
+  // Stage 4: Decay-Aware Multi-Tap STFT Dereverberation (short room + long chorus delay/echo tails)
+  // Distinguishes true decaying reverb/echo tails (falling below recent energy) from held dry
+  // vocal notes (sustaining near steady amplitude) so sustained notes never self-cancel.
   checkAbort();
-  report('Reducing reverb & echo tails', 78);
+  report('Reducing reverb & chorus echo tails', 77);
   const hopSec = HOP_SIZE / sr;
-  const decayPerFrame = Math.exp(-hopSec / (0.24 - normStrength * 0.08)); // ~160..240 ms room decay
-  const delayFrames = 3; // ~70 ms early-reflection guard so dry vocal attacks remain crisp
-  const betaTail = 0.36 + normStrength * 0.66; // Wiener tail subtraction strength
-  const drFloor = Math.max(0.04, 0.18 - normStrength * 0.13);
+  const decayShort = Math.exp(-hopSec / (0.24 - normStrength * 0.07)); // ~170..240 ms room tail
+  const delayShort = 3; // ~70 ms guard keeps dry attacks crisp
+  const betaShort = (isMaxDsp ? 0.34 : 0.3) + normStrength * 0.42;
 
-  const reverbEnergy = new Float32Array(activeBins);
-  const delayedPow = new Float32Array(delayFrames * activeBins);
+  const decayLong = Math.exp(-hopSec / (0.46 - normStrength * 0.09)); // ~370..460 ms chorus delay/echo
+  const delayLong = 8; // ~185 ms echo guard
+  const betaLong = (isMaxDsp ? 0.24 : 0.14) + normStrength * 0.32;
+
+  const drFloor = Math.max(isMaxDsp ? 0.05 : 0.06, 0.18 - normStrength * 0.11);
+
+  const reverbShort = new Float32Array(activeBins);
+  const delayedShort = new Float32Array(delayShort * activeBins);
+  const reverbLong = new Float32Array(activeBins);
+  const delayedLong = new Float32Array(delayLong * activeBins);
+  const recentPeak = new Float32Array(activeBins);
+  const peakDecay = Math.exp(-hopSec / 0.55);
 
   for (let t = 0; t < frameCount; t++) {
     if (t > 0 && t % 200 === 0) {
@@ -621,21 +713,40 @@ export async function separateVocalFromMix(
       await yieldTick();
     }
     const rowOff = t * activeBins;
-    const dSlot = (t % delayFrames) * activeBins;
+    const dsSlot = (t % delayShort) * activeBins;
+    const dlSlot = (t % delayLong) * activeBins;
 
     for (let k = 0; k < activeBins; k++) {
       const m = workingMag[rowOff + k];
       const curPow = m * m;
-      const pastPow = delayedPow[dSlot + k];
-      delayedPow[dSlot + k] = curPow;
+      const pastShort = delayedShort[dsSlot + k];
+      const pastLong = delayedLong[dlSlot + k];
+      delayedShort[dsSlot + k] = curPow;
+      delayedLong[dlSlot + k] = curPow;
 
-      const decayed = reverbEnergy[k] * decayPerFrame;
-      // Late tail follows decaying past energy (never immediately chases a brand-new vocal onset)
-      const nextRev = Math.max(decayed, pastPow * (0.5 + normStrength * 0.25));
-      reverbEnergy[k] = nextRev;
+      const decShort = reverbShort[k] * decayShort;
+      reverbShort[k] = Math.max(decShort, pastShort * (0.46 + normStrength * 0.22));
 
-      if (t >= delayFrames && curPow > EPS) {
-        const gainSq = Math.max(drFloor * drFloor, (curPow - betaTail * decayed) / (curPow + EPS));
+      const decLong = reverbLong[k] * decayLong;
+      reverbLong[k] = Math.max(decLong, pastLong * (0.38 + normStrength * 0.18));
+
+      const pk = Math.max(curPow, recentPeak[k] * peakDecay);
+      recentPeak[k] = pk;
+
+      if (t >= delayShort && curPow > EPS) {
+        // Decay factor: ~0.08 when actively sustaining at peak level (dry held note),
+        // ramping cleanly to 1.0 when energy drops below ~70% of recent peak (reverb/echo tail).
+        const sustainRatio = Math.min(1, curPow / Math.max(EPS, pk));
+        const tailLikelihood =
+          sustainRatio >= 0.84
+            ? 0.08
+            : sustainRatio <= 0.56
+            ? 1.0
+            : 0.08 + ((0.84 - sustainRatio) / 0.28) * 0.92;
+        const shortTerm = betaShort * decShort * 1.18;
+        const longTerm = t >= delayLong && isMaxDsp ? betaLong * decLong * 1.35 : 0;
+        const tailPow = tailLikelihood * (shortTerm + longTerm);
+        const gainSq = Math.max(drFloor * drFloor, (curPow - tailPow) / (curPow + EPS));
         const drGain = Math.sqrt(gainSq);
         workingMag[rowOff + k] = m * drGain;
         maskBuf[rowOff + k] *= drGain;
@@ -647,17 +758,18 @@ export async function separateVocalFromMix(
   checkAbort();
   report('Reconstructing isolated vocal stem', 88);
   const bandWeight = new Float32Array(activeBins);
-  // Suppress kick/bass bleed firmly on stereo & dense mixes while preserving full baritone A2 on dry mono vocals
+  // Keep full baritone/alto fundamentals (E2–A3) intact instead of cutting into vocal range,
+  // while still eliminating sub-bass kick/808 rumble below ~78–108 Hz.
   const hpStart = isStereoSource
-    ? 112 + normStrength * 38
+    ? 74 + normStrength * 26
     : isDenseMix
-    ? 92 + normStrength * 34
-    : 62;
+    ? 68 + normStrength * 22
+    : 58;
   const hpFull = isStereoSource
-    ? 168 + normStrength * 48
+    ? 112 + normStrength * 34
     : isDenseMix
-    ? 142 + normStrength * 44
-    : 90;
+    ? 102 + normStrength * 28
+    : 82;
   for (let k = 0; k < activeBins; k++) {
     const hz = k * hzPerBin;
     let w = 1.0;
@@ -717,6 +829,42 @@ export async function separateVocalFromMix(
     }
   }
 
+  // Soft noise-floor gate on silent inter-phrase gaps so residual hiss is never pumped up
+  if (runDeepStages) {
+    const win = Math.max(128, Math.round(sr * 0.025));
+    const blocks = Math.ceil(totalSamples / win);
+    const blockRms = new Float32Array(blocks);
+    for (let b = 0; b < blocks; b++) {
+      const s0 = b * win;
+      const s1 = Math.min(totalSamples, s0 + win);
+      let e = 0;
+      for (let i = s0; i < s1; i++) e += isolated[i] * isolated[i];
+      blockRms[b] = Math.sqrt(e / Math.max(1, s1 - s0));
+    }
+    const sortedBlockRms = Array.from(blockRms).sort((a, b) => a - b);
+    const p92 = sortedBlockRms[Math.floor(sortedBlockRms.length * 0.92)] ?? 0;
+    const gateThresh = Math.max(1e-4, p92 * (isMaxDsp ? 0.075 : 0.045));
+    let prevG = 1.0;
+    for (let b = 0; b < blocks; b++) {
+      const r = blockRms[b];
+      const targetG = r >= gateThresh ? 1.0 : Math.max(0.08, (r / gateThresh) * (r / gateThresh));
+      const s0 = b * win;
+      const s1 = Math.min(totalSamples, s0 + win);
+      const len = Math.max(1, s1 - s0);
+      for (let i = s0; i < s1; i++) {
+        const g = prevG + (targetG - prevG) * ((i - s0) / len);
+        isolated[i] *= g;
+      }
+      prevG = targetG;
+    }
+  }
+
+  // Compute exact phase-aligned residual backing BEFORE any output normalization
+  const removedBacking = new Float32Array(totalSamples);
+  for (let i = 0; i < totalSamples; i++) {
+    removedBacking[i] = Math.max(-0.98, Math.min(0.98, rawMonoInput[i] - isolated[i]));
+  }
+
   // Gentle soft normalization to keep isolated stem comfortable for A/B audition without clipping
   let peakOut = 1e-6;
   for (let i = 0; i < totalSamples; i++) {
@@ -751,20 +899,23 @@ export async function separateVocalFromMix(
   // Also ensure mono silence stays zeroed
   if (computeRms(rawMonoInput) < 1e-5) {
     isolated.fill(0);
+    removedBacking.fill(0);
   }
 
   report('Vocal stem isolated', 100);
   return {
     isolatedVocal: isolated,
+    removedBacking,
     sampleRate: sr,
     meta: {
       engine,
-      engineLabel: engine === 'fast-dsp' ? 'Fast DSP' : 'Deep DSP Isolation',
+      engineLabel,
       strength,
       suppressionDb,
       elapsedMs: Date.now() - startMs,
       isStereoSource,
       usedRepetSim,
+      usedChordSuppress,
     },
   };
 }

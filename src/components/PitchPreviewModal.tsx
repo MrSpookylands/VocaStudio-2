@@ -15,6 +15,7 @@ import {
   ZoomOut,
 } from 'lucide-react';
 import { midiToNoteName } from '../utils/musicTheory';
+import { mergePitchContours, slicePitchContour } from '../utils/previewAligner';
 import type { VocalIsolationEngine } from '../utils/vocalSeparator';
 import {
   DEFAULT_PITCH_TUNING,
@@ -24,7 +25,7 @@ import {
   type PitchTrackingResult,
 } from '../utils/yinPitchTracker';
 
-type AuditionMode = 'original' | 'isolated' | 'guide' | 'both';
+type AuditionMode = 'original' | 'isolated' | 'backing' | 'guide' | 'both';
 
 interface PitchPreviewModalProps {
   isOpen: boolean;
@@ -33,6 +34,7 @@ interface PitchPreviewModalProps {
   initialResult: PitchTrackingResult;
   audioBuffer?: AudioBuffer | null;
   isolatedVocalBuffer?: AudioBuffer | null;
+  removedBackingBuffer?: AudioBuffer | null;
   isolationEngine?: VocalIsolationEngine;
   isolationStrength?: number;
   isRerunningIsolation?: boolean;
@@ -62,6 +64,7 @@ export function PitchPreviewModal({
   initialResult,
   audioBuffer,
   isolatedVocalBuffer,
+  removedBackingBuffer,
   isolationEngine,
   isolationStrength,
   isRerunningIsolation = false,
@@ -82,11 +85,16 @@ export function PitchPreviewModal({
   const [auditionMode, setAuditionMode] = useState<AuditionMode>(
     isolatedVocalBuffer || audioBuffer ? 'both' : 'guide'
   );
+  const [audioVolume, setAudioVolume] = useState(0.75);
+  const [guideVolume, setGuideVolume] = useState(0.32);
+  const [showRawGhost, setShowRawGhost] = useState(true);
+  const [showClarityStrip, setShowClarityStrip] = useState(true);
+  const [showF0Curve, setShowF0Curve] = useState(true);
   const [draftStrength, setDraftStrength] = useState<number>(
-    isolationStrength ?? initialResult.isolationMeta?.strength ?? 68
+    isolationStrength ?? initialResult.isolationMeta?.strength ?? 76
   );
   const [draftEngine, setDraftEngine] = useState<VocalIsolationEngine>(
-    isolationEngine ?? initialResult.isolationMeta?.engine ?? 'deep-dsp'
+    isolationEngine ?? initialResult.isolationMeta?.engine ?? 'max-dsp'
   );
   const [loopEnabled, setLoopEnabled] = useState(false);
   const [isPlaying, setIsPlaying] = useState(false);
@@ -96,6 +104,8 @@ export function PitchPreviewModal({
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const audioCtxRef = useRef<AudioContext | null>(null);
   const activeSourceRef = useRef<AudioBufferSourceNode | null>(null);
+  const backingGainRef = useRef<GainNode | null>(null);
+  const guideMasterGainRef = useRef<GainNode | null>(null);
   const synthOscsRef = useRef<Array<OscillatorNode | GainNode>>([]);
   const rafRef = useRef<number | null>(null);
   const playStartCtxTimeRef = useRef(0);
@@ -177,6 +187,8 @@ export function PitchPreviewModal({
         // Ignore cleanup errors
       }
     }
+    backingGainRef.current = null;
+    guideMasterGainRef.current = null;
     synthOscsRef.current = [];
     setIsPlaying(false);
   }, []);
@@ -203,9 +215,30 @@ export function PitchPreviewModal({
     setSelectedIdx(null);
     setPlayheadSec(0);
     setAuditionMode(isolatedVocalBuffer || audioBuffer ? 'both' : 'guide');
-    setDraftStrength(isolationStrength ?? initialResult.isolationMeta?.strength ?? 68);
-    setDraftEngine(isolationEngine ?? initialResult.isolationMeta?.engine ?? 'deep-dsp');
-  }, [initialResult, audioBuffer, isolatedVocalBuffer, isolationStrength, isolationEngine]);
+    setDraftStrength(isolationStrength ?? initialResult.isolationMeta?.strength ?? 76);
+    setDraftEngine(isolationEngine ?? initialResult.isolationMeta?.engine ?? 'max-dsp');
+  }, [initialResult, audioBuffer, isolatedVocalBuffer, removedBackingBuffer, isolationStrength, isolationEngine]);
+
+  // Live gain adjustments without restarting playback
+  useEffect(() => {
+    if (backingGainRef.current && audioCtxRef.current) {
+      backingGainRef.current.gain.setTargetAtTime(
+        auditionMode === 'both' ? audioVolume * 0.82 : audioVolume,
+        audioCtxRef.current.currentTime,
+        0.02
+      );
+    }
+  }, [audioVolume, auditionMode]);
+
+  useEffect(() => {
+    if (guideMasterGainRef.current && audioCtxRef.current) {
+      guideMasterGainRef.current.gain.setTargetAtTime(
+        auditionMode === 'both' ? guideVolume * 0.85 : guideVolume,
+        audioCtxRef.current.currentTime,
+        0.02
+      );
+    }
+  }, [guideVolume, auditionMode]);
 
   const startPlayback = useCallback(
     (fromSec: number) => {
@@ -226,12 +259,14 @@ export function PitchPreviewModal({
       playStartCtxTimeRef.current = startAt;
       playStartOffsetSecRef.current = Math.max(0, Math.min(durationSec - 0.05, fromSec));
 
-      // Audio backing layer: Original mix, Isolated vocal stem, or Isolated-preferred for Both
+      // Audio backing layer: Original mix, Isolated vocal stem, Removed Backing residual, or Vocal+Guide
       const backingBuffer =
         auditionMode === 'original'
           ? audioBuffer
           : auditionMode === 'isolated'
           ? isolatedVocalBuffer
+          : auditionMode === 'backing'
+          ? removedBackingBuffer
           : auditionMode === 'both'
           ? isolatedVocalBuffer ?? audioBuffer
           : null;
@@ -239,25 +274,27 @@ export function PitchPreviewModal({
         const src = ctx.createBufferSource();
         src.buffer = backingBuffer;
         const gain = ctx.createGain();
-        gain.gain.value = auditionMode === 'both' ? 0.62 : 0.9;
+        gain.gain.value = auditionMode === 'both' ? audioVolume * 0.82 : audioVolume;
         src.connect(gain);
         gain.connect(ctx.destination);
         src.start(startAt, playStartOffsetSecRef.current);
         activeSourceRef.current = src;
+        backingGainRef.current = gain;
         synthOscsRef.current.push(gain);
       }
 
-      // Extracted pitch guide layer
+      // Expressive Pitch Guide layer: follows real pitchPoints bend curve & vibrato LFO
       if (auditionMode === 'guide' || auditionMode === 'both') {
         const master = ctx.createGain();
-        master.gain.value = auditionMode === 'both' ? 0.24 : 0.34;
+        master.gain.value = auditionMode === 'both' ? guideVolume * 0.85 : guideVolume;
         master.connect(ctx.destination);
+        guideMasterGainRef.current = master;
         synthOscsRef.current.push(master);
 
         const beatsPerSec = Math.max(0.5, bpm / 60);
         for (const n of activeNotes) {
           const nStart = n.startSec ?? n.startBeat / beatsPerSec;
-          const nDur = n.durationSec ?? n.durationBeats / beatsPerSec;
+          const nDur = Math.max(0.04, n.durationSec ?? n.durationBeats / beatsPerSec);
           const nEnd = nStart + nDur;
           if (nEnd <= playStartOffsetSecRef.current) continue;
           const schedStart = Math.max(
@@ -269,7 +306,52 @@ export function PitchPreviewModal({
 
           const osc = ctx.createOscillator();
           osc.type = 'triangle';
-          osc.frequency.setValueAtTime(midiToHz(n.midiPitch), schedStart);
+          const baseFreq = midiToHz(n.midiPitch);
+          osc.frequency.setValueAtTime(baseFreq, schedStart);
+
+          // Schedule true extracted pitch bend curve (in cents) across the note span
+          if (n.pitchPoints && n.pitchPoints.length >= 2) {
+            const sortedPts = [...n.pitchPoints].sort((a, b) => a.offsetRatio - b.offsetRatio);
+            let started = false;
+            for (const pt of sortedPts) {
+              const absT = nStart + Math.max(0, Math.min(1, pt.offsetRatio)) * nDur;
+              const t = startAt + (absT - playStartOffsetSecRef.current);
+              const f = midiToHz(n.midiPitch + pt.cents / 100);
+              if (t < schedStart) {
+                osc.frequency.setValueAtTime(f, schedStart);
+                started = true;
+              } else if (t <= schedEnd) {
+                if (!started) {
+                  osc.frequency.setValueAtTime(f, schedStart);
+                  started = true;
+                } else {
+                  osc.frequency.linearRampToValueAtTime(f, t);
+                }
+              }
+            }
+          }
+
+          // Add natural vibrato LFO when extracted depth is meaningful
+          const vibDepth = n.vibrato?.depthCents ?? 0;
+          if (vibDepth >= 6 && nDur >= 0.28) {
+            const lfo = ctx.createOscillator();
+            lfo.type = 'sine';
+            lfo.frequency.value = Math.max(3.0, Math.min(8.5, n.vibrato.rateHz || 5.4));
+            const lfoGain = ctx.createGain();
+            const vibOnsetAbs = nStart + Math.max(0.15, Math.min(0.85, n.vibrato.onsetRatio || 0.35)) * nDur;
+            const vibStart = Math.max(schedStart, startAt + (vibOnsetAbs - playStartOffsetSecRef.current));
+            lfoGain.gain.setValueAtTime(0, schedStart);
+            lfoGain.gain.setValueAtTime(0, vibStart);
+            lfoGain.gain.linearRampToValueAtTime(
+              Math.min(70, vibDepth),
+              Math.min(schedEnd, vibStart + 0.14)
+            );
+            lfo.connect(lfoGain);
+            lfoGain.connect(osc.detune);
+            lfo.start(schedStart);
+            lfo.stop(schedEnd + 0.02);
+            synthOscsRef.current.push(lfo, lfoGain);
+          }
 
           const env = ctx.createGain();
           env.gain.setValueAtTime(0.0001, schedStart);
@@ -304,7 +386,19 @@ export function PitchPreviewModal({
       };
       rafRef.current = requestAnimationFrame(tick);
     },
-    [activeNotes, audioBuffer, isolatedVocalBuffer, auditionMode, bpm, durationSec, loopEnabled, stopPlayback]
+    [
+      activeNotes,
+      audioBuffer,
+      isolatedVocalBuffer,
+      removedBackingBuffer,
+      auditionMode,
+      audioVolume,
+      guideVolume,
+      bpm,
+      durationSec,
+      loopEnabled,
+      stopPlayback,
+    ]
   );
 
   // Restart smoothly if user switches A/B mode while playing
@@ -373,12 +467,25 @@ export function PitchPreviewModal({
       }
     }
 
-    // Subtle waveform peaks behind pitch data
+    // Optional Original Mix ghost waveform overlay to visually inspect removed backing energy
+    const rawPeaks = initialResult.analysis?.rawWaveformPeaks;
+    if (showRawGhost && rawPeaks && rawPeaks.length > 0) {
+      const midY = padTop + plotH * 0.5;
+      const maxAmp = plotH * 0.44;
+      ctx.fillStyle = 'rgba(245, 158, 11, 0.14)';
+      const bucketW = canvasWidth / rawPeaks.length;
+      for (let i = 0; i < rawPeaks.length; i++) {
+        const amp = rawPeaks[i] * maxAmp;
+        ctx.fillRect(i * bucketW, midY - amp, Math.max(1, bucketW - 0.3), amp * 2);
+      }
+    }
+
+    // Isolated vocal waveform peaks
     const peaks = initialResult.analysis?.waveformPeaks;
     if (peaks && peaks.length > 0) {
       const midY = padTop + plotH * 0.5;
       const maxAmp = plotH * 0.44;
-      ctx.fillStyle = 'rgba(71, 85, 105, 0.34)';
+      ctx.fillStyle = 'rgba(56, 189, 248, 0.22)';
       const bucketW = canvasWidth / peaks.length;
       for (let i = 0; i < peaks.length; i++) {
         const amp = peaks[i] * maxAmp;
@@ -398,7 +505,7 @@ export function PitchPreviewModal({
       const isSelected = idx === selectedIdx;
 
       ctx.fillStyle = isSelected
-        ? 'rgba(56, 189, 248, 0.42)'
+        ? 'rgba(56, 189, 248, 0.44)'
         : 'rgba(56, 189, 248, 0.22)';
       ctx.strokeStyle = isSelected ? '#F1F5F9' : '#38BDF8';
       ctx.lineWidth = isSelected ? 1.5 : 1;
@@ -418,9 +525,9 @@ export function PitchPreviewModal({
     // Continuous Viterbi F0 pitch trace curve
     const trace = initialResult.analysis?.midiTrace;
     const hopSec = initialResult.analysis?.hopSec ?? 0.01;
-    if (trace && trace.length > 0) {
+    if (showF0Curve && trace && trace.length > 0) {
       ctx.strokeStyle = '#7DD3FC';
-      ctx.lineWidth = 1.6;
+      ctx.lineWidth = 1.65;
       ctx.beginPath();
       let drawing = false;
       for (let i = 0; i < trace.length; i++) {
@@ -446,6 +553,30 @@ export function PitchPreviewModal({
       ctx.stroke();
     }
 
+    // Per-frame diagnostic clarity strip + octave-jump ticks
+    const conf = initialResult.analysis?.confidence;
+    const flags = initialResult.analysis?.octaveJumpFlags;
+    if (showClarityStrip && trace && conf && trace.length > 0) {
+      const stripY = canvasHeight - padBottom - 5;
+      const stripW = Math.max(1.2, hopSec * pxPerSec + 0.4);
+      for (let i = 0; i < trace.length; i++) {
+        if (trace[i] <= 0) continue;
+        const flag = flags ? flags[i] : 0;
+        const c = conf[i] ?? 0;
+        if (flag === 1) {
+          ctx.fillStyle = '#EF4444';
+          ctx.fillRect(i * hopSec * pxPerSec, padTop, Math.max(1.5, stripW), 8);
+          ctx.fillRect(i * hopSec * pxPerSec, stripY - 2, Math.max(2, stripW), 7);
+        } else if (flag === 2 || c < 0.55) {
+          ctx.fillStyle = 'rgba(245, 158, 11, 0.85)';
+          ctx.fillRect(i * hopSec * pxPerSec, stripY, stripW, 4);
+        } else {
+          ctx.fillStyle = `rgba(56, 189, 248, ${Math.min(0.9, 0.28 + c * 0.65).toFixed(2)})`;
+          ctx.fillRect(i * hopSec * pxPerSec, stripY, stripW, 4);
+        }
+      }
+    }
+
     // Playhead line
     const phX = Math.max(0, Math.min(canvasWidth, playheadSec * pxPerSec));
     ctx.strokeStyle = '#F59E0B';
@@ -467,6 +598,9 @@ export function PitchPreviewModal({
     playheadSec,
     bpm,
     zoom,
+    showRawGhost,
+    showClarityStrip,
+    showF0Curve,
   ]);
 
   const handleCanvasClick = (e: React.MouseEvent<HTMLCanvasElement>) => {
@@ -515,12 +649,25 @@ export function PitchPreviewModal({
     const next = list[selectedIdx + 1];
     const beatsPerSec = Math.max(0.5, bpm / 60);
     const s0 = curr.startSec ?? curr.startBeat / beatsPerSec;
-    const e1 = (next.startSec ?? next.startBeat / beatsPerSec) + (next.durationSec ?? next.durationBeats / beatsPerSec);
+    const e1 =
+      (next.startSec ?? next.startBeat / beatsPerSec) +
+      (next.durationSec ?? next.durationBeats / beatsPerSec);
     const newDurSec = Math.max(0.06, e1 - s0);
+    const currW = Math.max(0.05, curr.durationBeats);
+    const nextW = Math.max(0.05, next.durationBeats);
+    const dominantMidi = nextW > currW ? next.midiPitch : curr.midiPitch;
+    const mergedContour = mergePitchContours([curr, next], dominantMidi);
+    const bestVibrato =
+      (next.vibrato?.depthCents ?? 0) * nextW > (curr.vibrato?.depthCents ?? 0) * currW
+        ? { ...next.vibrato }
+        : { ...curr.vibrato };
     list.splice(selectedIdx, 2, {
       ...curr,
+      midiPitch: dominantMidi,
       durationSec: Number(newDurSec.toFixed(4)),
       durationBeats: Number((newDurSec * beatsPerSec).toFixed(3)),
+      pitchPoints: mergedContour,
+      vibrato: bestVibrato,
     });
     setManualNotes(list);
   };
@@ -537,6 +684,7 @@ export function PitchPreviewModal({
       playheadSec > s0 + 0.06 && playheadSec < s0 + d0 - 0.06
         ? playheadSec
         : s0 + d0 * 0.5;
+    const splitRatio = Math.max(0.05, Math.min(0.95, (splitAt - s0) / d0));
     const leftDur = splitAt - s0;
     const rightDur = s0 + d0 - splitAt;
     list.splice(
@@ -546,6 +694,8 @@ export function PitchPreviewModal({
         ...curr,
         durationSec: Number(leftDur.toFixed(4)),
         durationBeats: Number((leftDur * beatsPerSec).toFixed(3)),
+        pitchPoints: slicePitchContour(curr.pitchPoints, 0, splitRatio),
+        vibrato: { ...curr.vibrato, depthCents: 0 },
       },
       {
         ...curr,
@@ -553,6 +703,8 @@ export function PitchPreviewModal({
         startBeat: Number((splitAt * beatsPerSec).toFixed(3)),
         durationSec: Number(rightDur.toFixed(4)),
         durationBeats: Number((rightDur * beatsPerSec).toFixed(3)),
+        pitchPoints: slicePitchContour(curr.pitchPoints, splitRatio, 1),
+        vibrato: { ...curr.vibrato },
       }
     );
     setManualNotes(list);
@@ -616,7 +768,10 @@ export function PitchPreviewModal({
             </p>
             {initialResult.isolationMeta && (
               <p className="text-[10px] font-mono tabular-nums text-[#38BDF8] mt-0.5 truncate">
-                {initialResult.isolationMeta.engineLabel} · Cut: {initialResult.isolationMeta.suppressionDb.toFixed(1)} dB · {initialResult.isolationMeta.isStereoSource ? 'Stereo' : 'Mono'} · {(initialResult.isolationMeta.elapsedMs / 1000).toFixed(1)}s
+                {initialResult.isolationMeta.engineLabel} · Cut {initialResult.isolationMeta.suppressionDb.toFixed(1)} dB · {initialResult.isolationMeta.isStereoSource ? 'Stereo' : 'Mono'} · {(initialResult.isolationMeta.elapsedMs / 1000).toFixed(1)}s
+                {segmentedResult.diagnostics
+                  ? ` · Clarity ${Math.round(segmentedResult.diagnostics.avgConfidence * 100)}% · ${segmentedResult.diagnostics.vibratoNoteCount} vibrato · ${segmentedResult.diagnostics.jumpFlagCount} jump flags`
+                  : ''}
               </p>
             )}
           </div>
@@ -633,12 +788,16 @@ export function PitchPreviewModal({
           </button>
         </div>
 
-        {/* Warning strip if pitch looks flat or bass-heavy */}
-        {stats.isFlat && (
+        {/* Diagnostic warning strip if pitch looks flat or backing bleed / octave jumps detected */}
+        {(stats.isFlat ||
+          segmentedResult.diagnostics?.bleedRisk === 'high' ||
+          (segmentedResult.diagnostics?.jumpFlagCount ?? 0) >= 4) && (
           <div className="px-5 py-2 bg-[#451A03]/70 border-b border-[#F59E0B]/50 text-[11px] text-[#FDE68A] flex items-center gap-2 shrink-0">
             <AlertCircle className="w-3.5 h-3.5 text-[#FBBF24] shrink-0" />
             <span>
-              Extracted pitch has very little movement. Audition Original vs Pitch Guide, try Octave +12, or adjust Note Stability before applying.
+              {stats.isFlat
+                ? 'Extracted pitch has very little movement. Audition Original vs Isolated Vocal vs Pitch Guide, try Octave +12, or adjust Note Stability before applying.'
+                : `Diagnostic alert: ${segmentedResult.diagnostics?.jumpFlagCount ?? 0} sudden octave-band jump markers (red ticks) or low clarity detected. Audition Removed Backing to confirm no vocal was stripped, or raise Isolation Strength.`}
             </span>
           </div>
         )}
@@ -685,16 +844,19 @@ export function PitchPreviewModal({
               </span>
 
               <div className="flex items-center rounded-md border border-[#242D3D] bg-[#161C28] p-0.5 ml-1">
-                {(['original', 'isolated', 'guide', 'both'] as AuditionMode[]).map((mode) => {
+                {(['original', 'isolated', 'backing', 'guide', 'both'] as AuditionMode[]).map((mode) => {
                   const disabled =
                     (mode === 'original' && !audioBuffer) ||
                     (mode === 'isolated' && !isolatedVocalBuffer) ||
+                    (mode === 'backing' && !removedBackingBuffer) ||
                     (mode === 'both' && !audioBuffer && !isolatedVocalBuffer);
                   const label =
                     mode === 'original'
                       ? 'Original'
                       : mode === 'isolated'
                       ? 'Isolated Vocal'
+                      : mode === 'backing'
+                      ? 'Removed Backing'
                       : mode === 'guide'
                       ? 'Pitch Guide'
                       : 'Vocal + Guide';
@@ -747,6 +909,81 @@ export function PitchPreviewModal({
               >
                 <ZoomIn className="w-3.5 h-3.5" />
               </button>
+            </div>
+          </div>
+
+          {/* Diagnostic overlays & independent A/B mix levels */}
+          <div className="flex flex-wrap items-center justify-between gap-3 pt-1 text-[11px]">
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="text-[10px] font-mono text-[#64748B] uppercase tracking-wider mr-1">
+                Overlays
+              </span>
+              <button
+                type="button"
+                onClick={() => setShowRawGhost((v) => !v)}
+                className={`px-2 py-0.5 rounded border text-[10px] font-medium cursor-pointer transition-colors ${
+                  showRawGhost
+                    ? 'bg-[#451A03]/60 border-[#F59E0B]/60 text-[#FDE68A]'
+                    : 'bg-[#161C28] border-[#242D3D] text-[#64748B] hover:text-[#CBD5E1]'
+                }`}
+              >
+                Original Ghost
+              </button>
+              <button
+                type="button"
+                onClick={() => setShowClarityStrip((v) => !v)}
+                className={`px-2 py-0.5 rounded border text-[10px] font-medium cursor-pointer transition-colors ${
+                  showClarityStrip
+                    ? 'bg-[#082F49] border-[#38BDF8]/60 text-[#7DD3FC]'
+                    : 'bg-[#161C28] border-[#242D3D] text-[#64748B] hover:text-[#CBD5E1]'
+                }`}
+              >
+                Clarity Strip
+              </button>
+              <button
+                type="button"
+                onClick={() => setShowF0Curve((v) => !v)}
+                className={`px-2 py-0.5 rounded border text-[10px] font-medium cursor-pointer transition-colors ${
+                  showF0Curve
+                    ? 'bg-[#082F49] border-[#38BDF8]/60 text-[#7DD3FC]'
+                    : 'bg-[#161C28] border-[#242D3D] text-[#64748B] hover:text-[#CBD5E1]'
+                }`}
+              >
+                Pitch Trace
+              </button>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-4">
+              <label className="flex items-center gap-1.5 text-[10px] font-mono text-[#94A3B8]">
+                <span>Audio</span>
+                <input
+                  type="range"
+                  min={0}
+                  max={1}
+                  step={0.05}
+                  value={audioVolume}
+                  onChange={(e) => setAudioVolume(Number(e.target.value))}
+                  className="w-20 accent-[#38BDF8] cursor-pointer"
+                />
+                <span className="w-8 tabular-nums text-[#CBD5E1]">
+                  {Math.round(audioVolume * 100)}%
+                </span>
+              </label>
+              <label className="flex items-center gap-1.5 text-[10px] font-mono text-[#94A3B8]">
+                <span>Guide</span>
+                <input
+                  type="range"
+                  min={0}
+                  max={1}
+                  step={0.05}
+                  value={guideVolume}
+                  onChange={(e) => setGuideVolume(Number(e.target.value))}
+                  className="w-20 accent-[#38BDF8] cursor-pointer"
+                />
+                <span className="w-8 tabular-nums text-[#CBD5E1]">
+                  {Math.round(guideVolume * 100)}%
+                </span>
+              </label>
             </div>
           </div>
         </div>
@@ -847,7 +1084,8 @@ export function PitchPreviewModal({
                     }
                     className="flex-1 px-2 py-1.5 rounded bg-[#0B0E14] border border-[#242D3D] text-[11px] text-[#CBD5E1] focus:outline-none focus:border-[#38BDF8] disabled:opacity-40"
                   >
-                    <option value="deep-dsp">Deep DSP Isolation</option>
+                    <option value="max-dsp">Maximum Isolation (Recommended)</option>
+                    <option value="deep-dsp">Balanced Deep DSP</option>
                     <option value="fast-dsp">Fast DSP</option>
                     {initialResult.isolationMeta?.engine === 'local-stem' && (
                       <option value="local-stem">Local Stem Separator</option>
@@ -895,11 +1133,18 @@ export function PitchPreviewModal({
               <span className="text-xs font-semibold text-[#F1F5F9]">
                 Octave &amp; Block Edits
               </span>
-              {selectedIdx !== null && activeNotes[selectedIdx] && (
-                <span className="text-[11px] font-mono tabular-nums text-[#38BDF8]">
-                  Note #{selectedIdx + 1} · {midiToNoteName(activeNotes[selectedIdx].midiPitch)}
-                </span>
-              )}
+              {selectedIdx !== null && activeNotes[selectedIdx] && (() => {
+                const sn = activeNotes[selectedIdx];
+                const centsVals = (sn.pitchPoints ?? []).map((p) => p.cents);
+                const minC = centsVals.length > 0 ? Math.min(...centsVals) : 0;
+                const maxC = centsVals.length > 0 ? Math.max(...centsVals) : 0;
+                const vibC = sn.vibrato?.depthCents ?? 0;
+                return (
+                  <span className="text-[11px] font-mono tabular-nums text-[#38BDF8]">
+                    #{selectedIdx + 1} · {midiToNoteName(sn.midiPitch)} · {Math.round((sn.durationSec ?? sn.durationBeats / Math.max(0.5, bpm / 60)) * 1000)} ms · {minC}..{maxC}c{vibC >= 6 ? ` · vib ${vibC}c` : ''}
+                  </span>
+                );
+              })()}
             </div>
 
             <div className="flex items-center gap-2">

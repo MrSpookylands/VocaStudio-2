@@ -69,6 +69,7 @@ export async function runVocalIsolationInWorker(
             type: 'done';
             id: number;
             isolatedBuffer: ArrayBuffer;
+            removedBackingBuffer?: ArrayBuffer | null;
             sampleRate: number;
             meta: VocalIsolationMeta;
           }
@@ -87,6 +88,9 @@ export async function runVocalIsolationInWorker(
       if (msg.type === 'done') {
         resolve({
           isolatedVocal: new Float32Array(msg.isolatedBuffer),
+          removedBacking: msg.removedBackingBuffer
+            ? new Float32Array(msg.removedBackingBuffer)
+            : undefined,
           sampleRate: msg.sampleRate,
           meta: msg.meta,
         });

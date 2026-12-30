@@ -28,15 +28,23 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
       result.isolatedVocal.byteOffset,
       result.isolatedVocal.byteOffset + result.isolatedVocal.byteLength
     ) as ArrayBuffer;
+    const backingBuffer = result.removedBacking
+      ? (result.removedBacking.buffer.slice(
+          result.removedBacking.byteOffset,
+          result.removedBacking.byteOffset + result.removedBacking.byteLength
+        ) as ArrayBuffer)
+      : null;
+    const transfer: Transferable[] = backingBuffer ? [outBuffer, backingBuffer] : [outBuffer];
     (self as unknown as Worker).postMessage(
       {
         type: 'done',
         id,
         isolatedBuffer: outBuffer,
+        removedBackingBuffer: backingBuffer,
         sampleRate: result.sampleRate,
         meta: result.meta,
       },
-      [outBuffer]
+      transfer
     );
   } catch (err) {
     self.postMessage({

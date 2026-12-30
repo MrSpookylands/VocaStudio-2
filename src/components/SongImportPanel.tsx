@@ -93,6 +93,7 @@ interface PendingPreviewState {
   pitchResult: PitchTrackingResult;
   audioBuffer?: AudioBuffer | null;
   isolatedVocalBuffer?: AudioBuffer | null;
+  removedBackingBuffer?: AudioBuffer | null;
   isolationEngine: VocalIsolationEngine;
   isolationStrength: number;
   matchedSummary?: string | null;
@@ -145,8 +146,8 @@ export function SongImportPanel({
     lines: LrcTimedLine[];
   } | null>(null);
 
-  const [isolationEngine, setIsolationEngine] = useState<VocalIsolationEngine>('deep-dsp');
-  const [isolationStrength, setIsolationStrength] = useState<number>(68);
+  const [isolationEngine, setIsolationEngine] = useState<VocalIsolationEngine>('max-dsp');
+  const [isolationStrength, setIsolationStrength] = useState<number>(76);
   const [showLocalSepSetup, setShowLocalSepSetup] = useState(false);
   const [localSepStatus, setLocalSepStatus] = useState<StemSeparatorStatus | null>(null);
   const [probingLocalSep, setProbingLocalSep] = useState(false);
@@ -366,6 +367,7 @@ export function SongImportPanel({
     PitchTrackingResult & {
       audioBuffer?: AudioBuffer;
       isolatedVocalBuffer?: AudioBuffer | null;
+      removedBackingBuffer?: AudioBuffer | null;
       usedEngine: VocalIsolationEngine;
       usedStrength: number;
     }
@@ -613,6 +615,7 @@ export function SongImportPanel({
         pitchResult: result,
         audioBuffer: result.audioBuffer ?? null,
         isolatedVocalBuffer: result.isolatedVocalBuffer ?? null,
+        removedBackingBuffer: result.removedBackingBuffer ?? null,
         isolationEngine: result.usedEngine,
         isolationStrength: result.usedStrength,
         matchedSummary: summary,
@@ -658,6 +661,7 @@ export function SongImportPanel({
         pitchResult: result,
         audioBuffer: result.audioBuffer ?? null,
         isolatedVocalBuffer: result.isolatedVocalBuffer ?? null,
+        removedBackingBuffer: result.removedBackingBuffer ?? null,
         isolationEngine: result.usedEngine,
         isolationStrength: result.usedStrength,
         matchedSummary: summary,
@@ -704,6 +708,7 @@ export function SongImportPanel({
               pitchResult: result,
               audioBuffer: result.audioBuffer ?? prev.audioBuffer,
               isolatedVocalBuffer: result.isolatedVocalBuffer ?? null,
+              removedBackingBuffer: result.removedBackingBuffer ?? null,
               isolationEngine: result.usedEngine,
               isolationStrength: result.usedStrength,
               matchedSummary: summary,
@@ -856,17 +861,17 @@ export function SongImportPanel({
               onClick={() => {
                 const action = localSepFallbackAction;
                 setLocalSepFallbackAction(null);
-                setIsolationEngine('deep-dsp');
+                setIsolationEngine('max-dsp');
                 setErrorMsg(null);
                 if (action === 'match-both') {
-                  void handleMatchBoth('deep-dsp');
+                  void handleMatchBoth('max-dsp');
                 } else {
-                  void handleCopyPitchOnly('deep-dsp');
+                  void handleCopyPitchOnly('max-dsp');
                 }
               }}
               className="w-full py-1.5 px-2.5 rounded bg-[#161C28] border border-[#38BDF8]/60 hover:bg-[#1E293B] text-[11px] font-semibold text-[#38BDF8] cursor-pointer transition-colors"
             >
-              Retry with Deep DSP Isolation
+              Retry with Maximum Isolation
             </button>
           )}
         </div>
@@ -1154,8 +1159,10 @@ export function SongImportPanel({
             </span>
           </div>
           <span className="text-[10px] font-mono text-[#64748B] shrink-0">
-            {isolationEngine === 'deep-dsp'
-              ? '15–90s'
+            {isolationEngine === 'max-dsp'
+              ? '25–90s'
+              : isolationEngine === 'deep-dsp'
+              ? '12–45s'
               : isolationEngine === 'fast-dsp'
               ? '1–3s'
               : 'CLI'}
@@ -1172,7 +1179,8 @@ export function SongImportPanel({
             onChange={(e) => setIsolationEngine(e.target.value as VocalIsolationEngine)}
             className="w-full px-2.5 py-1.5 rounded-md bg-[#0B0E14] border border-[#242D3D] text-[11px] text-[#F1F5F9] focus:outline-none focus:border-[#38BDF8] disabled:opacity-50"
           >
-            <option value="deep-dsp">Deep DSP Isolation (Recommended · STFT + HPSS + REPET-SIM + Dereverb)</option>
+            <option value="max-dsp">Maximum Isolation (Recommended · Multi-Pass HPSS + Chord + REPET-SIM)</option>
+            <option value="deep-dsp">Balanced Deep DSP (STFT + HPSS + REPET-SIM + Dereverb)</option>
             <option value="fast-dsp">Fast DSP (Lightweight Mid/Side)</option>
             {desktopMode && (
               <option value="local-stem">Local Stem Separator (Optional CLI)</option>
@@ -1523,6 +1531,7 @@ export function SongImportPanel({
           initialResult={pendingPreview.pitchResult}
           audioBuffer={pendingPreview.audioBuffer}
           isolatedVocalBuffer={pendingPreview.isolatedVocalBuffer}
+          removedBackingBuffer={pendingPreview.removedBackingBuffer}
           isolationEngine={pendingPreview.isolationEngine}
           isolationStrength={pendingPreview.isolationStrength}
           isRerunningIsolation={isRerunningIsolation}
