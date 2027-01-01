@@ -28,9 +28,9 @@ export interface PitchSegmentationTuning {
 }
 
 export const DEFAULT_PITCH_TUNING: PitchSegmentationTuning = {
-  dropoutBridgeMs: 200,
-  stability: 58,
-  minNoteMs: 85,
+  dropoutBridgeMs: 220,
+  stability: 64,
+  minNoteMs: 90,
   octaveShift: 0,
   snapScaleKey: null,
 };
@@ -61,6 +61,10 @@ export interface CachedPitchAnalysis {
   confidence: Float32Array;
   /** Per-frame diagnostic marker (1 = sudden octave/leap ambiguity, 2 = low-clarity bleed). */
   octaveJumpFlags?: Uint8Array;
+  /** Per-frame normalized vocal consonant/re-articulation spectral onset flux [0..1]. */
+  onsetFlux?: Float32Array;
+  /** Estimated global song tuning deviation from A=440 Hz in cents [-48..+48]. */
+  tuningOffsetCents?: number;
   detectedBpm: number;
   detectedTimeSignature: TimeSignature;
   isStereoMix: boolean;
@@ -83,6 +87,7 @@ export interface PitchTrackingResult {
   diagnostics?: PitchDiagnostics;
   analysis?: CachedPitchAnalysis;
   tuning?: PitchSegmentationTuning;
+  tuningOffsetCents?: number;
   isolationMeta?: VocalIsolationMeta;
   isolatedVocalPcm?: Float32Array;
   isolatedVocalSampleRate?: number;
@@ -663,11 +668,155 @@ interface PyinCandidate {
   clarity: number;
 }
 
+const SPEC_FFT_SIZE = 2048;
+const specBitRev = new Uint32Array(SPEC_FFT_SIZE);
+const specCos = new Float32Array(SPEC_FFT_SIZE / 2);
+const specSin = new Float32Array(SPEC_FFT_SIZE / 2);
+const specHann = new Float32Array(SPEC_FFT_SIZE);
+
+(function initSpecFft() {
+  const bits = Math.round(Math.log2(SPEC_FFT_SIZE));
+  for (let i = 0; i < SPEC_FFT_SIZE; i++) {
+    let x = i;
+    let r = 0;
+    for (let b = 0; b < bits; b++) {
+      r = (r << 1) | (x & 1);
+      x >>= 1;
+    }
+    specBitRev[i] = r;
+  }
+  for (let i = 0; i < SPEC_FFT_SIZE / 2; i++) {
+    const a = (-2 * Math.PI * i) / SPEC_FFT_SIZE;
+    specCos[i] = Math.cos(a);
+    specSin[i] = Math.sin(a);
+  }
+  for (let i = 0; i < SPEC_FFT_SIZE; i++) {
+    specHann[i] = 0.5 * (1 - Math.cos((2 * Math.PI * i) / (SPEC_FFT_SIZE - 1)));
+  }
+})();
+
+function specFftForward(re: Float32Array, im: Float32Array): void {
+  const n = SPEC_FFT_SIZE;
+  for (let i = 0; i < n; i++) {
+    const j = specBitRev[i];
+    if (j > i) {
+      const tr = re[i]; re[i] = re[j]; re[j] = tr;
+      const ti = im[i]; im[i] = im[j]; im[j] = ti;
+    }
+  }
+  for (let size = 2; size <= n; size <<= 1) {
+    const half = size >> 1;
+    const step = n / size;
+    for (let start = 0; start < n; start += size) {
+      let tw = 0;
+      for (let k = 0; k < half; k++) {
+        const c = specCos[tw];
+        const s = specSin[tw];
+        const i1 = start + k;
+        const i2 = i1 + half;
+        const xr = re[i2] * c - im[i2] * s;
+        const xi = re[i2] * s + im[i2] * c;
+        re[i2] = re[i1] - xr;
+        im[i2] = im[i1] - xi;
+        re[i1] += xr;
+        im[i1] += xi;
+        tw += step;
+      }
+    }
+  }
+}
+
+/**
+ * Scores a MIDI candidate's harmonic series support (F0 + 2F0..6F0) against the frame's
+ * magnitude spectrum, while checking whether f0/2 carries a genuine fundamental to suppress
+ * octave-up flips on warm baritone/alto notes.
+ */
+function scoreCandidateHarmonicSalience(
+  magRow: Float32Array,
+  activeBins: number,
+  hzPerBin: number,
+  midi: number
+): { salience: number; hasStrongSubFundamental: boolean } {
+  const f0 = 440 * Math.pow(2, (midi - 69) / 12);
+  let rowPeak = 1e-6;
+  const searchHi = Math.min(activeBins - 1, Math.ceil(3600 / hzPerBin));
+  for (let k = 2; k <= searchHi; k++) {
+    if (magRow[k] > rowPeak) rowPeak = magRow[k];
+  }
+  const invPeak = 1 / rowPeak;
+
+  let salSum = 0;
+  let wSum = 0;
+  let fundEnergy = 0;
+  for (let h = 1; h <= 6; h++) {
+    const fh = f0 * h;
+    const bin = Math.round(fh / hzPerBin);
+    if (bin < 2 || bin >= activeBins - 2) continue;
+    const p = Math.max(magRow[bin - 1], magRow[bin], magRow[bin + 1]) * invPeak;
+    const w = Math.pow(0.82, h - 1);
+    salSum += Math.sqrt(Math.max(0, p)) * w;
+    wSum += w;
+    if (h === 1) fundEnergy = p;
+  }
+  const salience = wSum > 0 ? Math.max(0, Math.min(1, salSum / wSum)) : 0.5;
+
+  // Check half-frequency (octave below) only if still in realistic vocal range (>= 98 Hz)
+  let hasStrongSubFundamental = false;
+  const subHz = f0 * 0.5;
+  if (subHz >= 98) {
+    const sBin = Math.round(subHz / hzPerBin);
+    if (sBin >= 2 && sBin < activeBins - 2) {
+      const subPeak = Math.max(magRow[sBin - 1], magRow[sBin], magRow[sBin + 1]) * invPeak;
+      // Also confirm odd harmonic (3 * subHz) exists so a lone low bass rumble doesn't fake a vocal sub-fundamental
+      const oddBin = Math.round((subHz * 3) / hzPerBin);
+      const oddPeak =
+        oddBin >= 2 && oddBin < activeBins - 2
+          ? Math.max(magRow[oddBin - 1], magRow[oddBin], magRow[oddBin + 1]) * invPeak
+          : 0;
+      if (subPeak >= Math.max(0.26, fundEnergy * 0.52) && oddPeak >= 0.14) {
+        hasStrongSubFundamental = true;
+      }
+    }
+  }
+  return { salience, hasStrongSubFundamental };
+}
+
+/**
+ * Estimates global tuning deviation from A=440 Hz in cents [-48..+48] using a confidence-weighted
+ * circular mean of fractional MIDI residuals across clear voiced candidates.
+ */
+function estimateGlobalTuningOffsetCents(
+  frameCandidates: PyinCandidate[][],
+  frameEnergyMask: Float32Array
+): number {
+  let cosSum = 0;
+  let sinSum = 0;
+  let wTotal = 0;
+  for (let f = 0; f < frameCandidates.length; f++) {
+    const e = frameEnergyMask[f];
+    if (e < 0.25) continue;
+    const top = frameCandidates[f]?.[0];
+    if (!top || top.clarity < 0.72 || top.prob < 0.55) continue;
+    const frac = top.midi - Math.round(top.midi); // [-0.5 .. +0.5]
+    const angle = frac * 2 * Math.PI;
+    const w = top.clarity * e;
+    cosSum += Math.cos(angle) * w;
+    sinSum += Math.sin(angle) * w;
+    wTotal += w;
+  }
+  if (wTotal < 8) return 0;
+  const meanLen = Math.hypot(cosSum, sinSum) / wTotal;
+  // Require a genuinely coherent tuning peak (ignore atonal/noisy or wide-vibrato-dominated clips)
+  if (meanLen < 0.42) return 0;
+  const cents = (Math.atan2(sinSum, cosSum) / (2 * Math.PI)) * 100;
+  const rounded = Math.round(Math.max(-48, Math.min(48, cents)));
+  return Math.abs(rounded) >= 12 ? rounded : 0;
+}
+
 /**
  * Multi-candidate Probabilistic YIN (pYIN) frame extractor:
  * Evaluates all local CMND troughs across the vocal band using a Beta-shaped threshold
- * prior (inspired by Mauch & Dixon, 2014) so brief dips or harmonic competition do not
- * force a premature greedy commitment to an octave error or unvoiced zero.
+ * prior (inspired by Mauch & Dixon, 2014) fused with a larger 52ms integration window.
  */
 function extractPyinFrameCandidates(
   samples: Float32Array,
@@ -681,7 +830,7 @@ function extractPyinFrameCandidates(
   minHz: number,
   maxHz: number
 ): PyinCandidate[] {
-  const intWin = Math.min(540, frameSize - tauMax);
+  const intWin = Math.min(720, frameSize - tauMax);
   if (intWin < 64) return [];
 
   diffBuf[0] = 0;
@@ -793,7 +942,8 @@ function extractPyinFrameCandidates(
 function decodeViterbiMelody(
   frameCandidates: PyinCandidate[][],
   frameEnergyMask: Float32Array,
-  frameFormantMask: Float32Array | null
+  frameFormantMask: Float32Array | null,
+  registerCenter?: { lowMidi: number; highMidi: number } | null
 ): { midiTrace: Float32Array; voicedProb: Float32Array; confidence: Float32Array } {
   const T = frameCandidates.length;
   const midiTrace = new Float32Array(T);
@@ -855,8 +1005,19 @@ function decodeViterbiMelody(
 
     let maxVoicedP = 0;
     for (const c of cands) {
-      const state = Math.max(0, Math.min(NUM_PITCH_STATES - 1, Math.round(c.midi) - MIDI_MIN_STATE));
-      const pScaled = Math.max(0.01, Math.min(0.98, c.prob * (0.52 + 0.48 * activeGate)));
+      const midiRound = Math.round(c.midi);
+      const state = Math.max(0, Math.min(NUM_PITCH_STATES - 1, midiRound - MIDI_MIN_STATE));
+      // Gentle adaptive vocal-register prior (Pass 2 only): penalizes stray out-of-range spikes
+      // while leaving legitimate belts/falsetto within ±9 st completely untouched.
+      let regMult = 1.0;
+      if (registerCenter) {
+        if (midiRound < registerCenter.lowMidi - 7) {
+          regMult = Math.max(0.42, 1.0 - (registerCenter.lowMidi - 7 - midiRound) * 0.065);
+        } else if (midiRound > registerCenter.highMidi + 8) {
+          regMult = Math.max(0.48, 1.0 - (midiRound - registerCenter.highMidi - 8) * 0.06);
+        }
+      }
+      const pScaled = Math.max(0.01, Math.min(0.98, c.prob * regMult * (0.52 + 0.48 * activeGate)));
       const logE = Math.log(pScaled) * 1.45;
       if (logE > emission[state]) {
         emission[state] = logE;
@@ -987,13 +1148,104 @@ function measureVibratoAndContour(
     };
   }
 
-  const maxPts = durSec >= 1.4 ? 28 : durSec >= 0.7 ? 18 : 10;
+  // Light triangular smoothing removes single-frame micro-jitter while preserving scoops & falls
+  const smoothMidi = new Float32Array(count);
+  for (let i = 0; i < count; i++) {
+    const prev = i > 0 ? segmentMidi[i - 1] : segmentMidi[i];
+    const curr = segmentMidi[i];
+    const next = i < count - 1 ? segmentMidi[i + 1] : segmentMidi[i];
+    smoothMidi[i] = 0.25 * prev + 0.5 * curr + 0.25 * next;
+  }
+
+  // Estimate natural vibrato depth & rate on sustained notes (>= 0.28s) using
+  // a linearly detrended smoothed tail so scoops or gentle fall-offs never mask real vibrato.
+  let vibrato: VibratoConfig = { depthCents: 0, rateHz: 5.3, onsetRatio: 0.42 };
+  if (durSec >= 0.28 && count >= 12) {
+    const tailStart = Math.floor(count * 0.24);
+    const tailLen = count - tailStart;
+    if (tailLen >= 9) {
+      let sx = 0;
+      let sy = 0;
+      let sxx = 0;
+      let sxy = 0;
+      for (let i = 0; i < tailLen; i++) {
+        const y = smoothMidi[tailStart + i];
+        sx += i;
+        sy += y;
+        sxx += i * i;
+        sxy += i * y;
+      }
+      const denom = tailLen * sxx - sx * sx;
+      const slope = Math.abs(denom) > 1e-9 ? (tailLen * sxy - sx * sy) / denom : 0;
+      const intercept = (sy - slope * sx) / tailLen;
+      const devs = new Float32Array(tailLen);
+      let sqSum = 0;
+      for (let i = 0; i < tailLen; i++) {
+        const d = (smoothMidi[tailStart + i] - (intercept + slope * i)) * 100;
+        devs[i] = d;
+        sqSum += d * d;
+      }
+      const rmsCents = Math.sqrt(sqSum / tailLen);
+      let zeroCrossings = 0;
+      for (let i = 1; i < tailLen; i++) {
+        if ((devs[i - 1] < 0 && devs[i] >= 0) || (devs[i - 1] > 0 && devs[i] <= 0)) {
+          zeroCrossings++;
+        }
+      }
+      const tailDur = tailLen * hopSec;
+      const estRate = tailDur > 0.12 ? zeroCrossings / (2 * tailDur) : 5.3;
+      if (rmsCents >= 7 && rmsCents <= 92 && estRate >= 3.0 && estRate <= 8.6) {
+        // Dynamically detect where vibrato actually blooms (straight onset -> blossoming tail)
+        const winLen = Math.max(4, Math.round(0.08 / Math.max(0.005, hopSec)));
+        let bloomRatio = 0.3;
+        const threshRms = Math.max(6, rmsCents * 0.42);
+        for (let k = 0; k <= tailLen - winLen; k++) {
+          let wSq = 0;
+          for (let j = 0; j < winLen; j++) {
+            const d = devs[k + j];
+            wSq += d * d;
+          }
+          if (Math.sqrt(wSq / winLen) >= threshRms) {
+            const absIdx = tailStart + k;
+            bloomRatio = Number(Math.max(0.18, Math.min(0.62, absIdx / Math.max(1, count))).toFixed(2));
+            break;
+          }
+        }
+        vibrato = {
+          depthCents: Math.round(Math.min(72, rmsCents * 1.41)),
+          rateHz: Number(estRate.toFixed(1)),
+          onsetRatio: bloomRatio,
+        };
+      }
+    }
+  }
+
+  // When vibrato is extracted into its own VibratoConfig, lightly low-pass the tail of
+  // pitchPoints so slow scoops/glides/fall-offs remain intact without double-stacking vibrato wobble.
+  const contourMidi = new Float32Array(smoothMidi);
+  if (vibrato.depthCents >= 10 && count >= 14) {
+    const tailIdx = Math.floor(count * vibrato.onsetRatio);
+    const halfWin = Math.max(3, Math.round(0.065 / Math.max(0.005, hopSec)));
+    for (let i = tailIdx; i < count; i++) {
+      let sum = 0;
+      let w = 0;
+      const a = Math.max(0, i - halfWin);
+      const b = Math.min(count - 1, i + halfWin);
+      for (let j = a; j <= b; j++) {
+        sum += smoothMidi[j];
+        w++;
+      }
+      contourMidi[i] = sum / Math.max(1, w);
+    }
+  }
+
+  const maxPts = durSec >= 1.2 ? 32 : durSec >= 0.5 ? 20 : 12;
   const pitchPoints: PitchPoint[] = [];
   const sampleCount = Math.min(count, maxPts);
   for (let i = 0; i < sampleCount; i++) {
     const idx = sampleCount === 1 ? 0 : Math.round((i / (sampleCount - 1)) * (count - 1));
     const cents = Math.round(
-      Math.max(-240, Math.min(240, (segmentMidi[idx] - dominantMidi) * 100))
+      Math.max(-240, Math.min(240, (contourMidi[idx] - dominantMidi) * 100))
     );
     pitchPoints.push({
       offsetRatio: Number((sampleCount === 1 ? 0 : i / (sampleCount - 1)).toFixed(3)),
@@ -1002,47 +1254,6 @@ function measureVibratoAndContour(
   }
   pitchPoints[0].offsetRatio = 0;
   pitchPoints[pitchPoints.length - 1].offsetRatio = 1;
-
-  // Estimate natural vibrato depth & rate on sustained notes (>= 0.34s) using
-  // a linearly detrended tail so scoops or gentle fall-offs never mask real vibrato.
-  let vibrato: VibratoConfig = { depthCents: 0, rateHz: 5.3, onsetRatio: 0.45 };
-  if (durSec >= 0.34 && count >= 14) {
-    const tailStart = Math.floor(count * 0.25);
-    const tail = segmentMidi.slice(tailStart);
-    const mLen = tail.length;
-    if (mLen >= 10) {
-      let sx = 0;
-      let sy = 0;
-      let sxx = 0;
-      let sxy = 0;
-      for (let i = 0; i < mLen; i++) {
-        sx += i;
-        sy += tail[i];
-        sxx += i * i;
-        sxy += i * tail[i];
-      }
-      const denom = mLen * sxx - sx * sx;
-      const slope = Math.abs(denom) > 1e-9 ? (mLen * sxy - sx * sy) / denom : 0;
-      const intercept = (sy - slope * sx) / mLen;
-      const devs = tail.map((m, i) => (m - (intercept + slope * i)) * 100);
-      const rmsCents = Math.sqrt(devs.reduce((a, b) => a + b * b, 0) / mLen);
-      let zeroCrossings = 0;
-      for (let i = 1; i < mLen; i++) {
-        if ((devs[i - 1] < 0 && devs[i] >= 0) || (devs[i - 1] > 0 && devs[i] <= 0)) {
-          zeroCrossings++;
-        }
-      }
-      const tailDur = mLen * hopSec;
-      const estRate = tailDur > 0.14 ? zeroCrossings / (2 * tailDur) : 5.3;
-      if (rmsCents >= 8 && rmsCents <= 85 && estRate >= 3.0 && estRate <= 8.8) {
-        vibrato = {
-          depthCents: Math.round(Math.min(68, rmsCents * 1.41)),
-          rateHz: Number(estRate.toFixed(1)),
-          onsetRatio: 0.32,
-        };
-      }
-    }
-  }
 
   return { pitchPoints, vibrato };
 }
@@ -1068,6 +1279,8 @@ export function segmentAnalysisToNotes(
   };
 
   const { midiTrace, confidence, vocalRms, hopSec } = analysis;
+  const onsetFlux = analysis.onsetFlux;
+  const tuningShiftSemis = (analysis.tuningOffsetCents ?? 0) / 100;
   const n = midiTrace.length;
   const safeBpm = Math.max(40, Math.min(240, bpm || analysis.detectedBpm || 120));
   const beatsPerSec = safeBpm / 60;
@@ -1100,7 +1313,7 @@ export function segmentAnalysisToNotes(
   // Stage A: Smoothly bridge short consonant / vibrato unvoiced dropouts (up to dropoutBridgeMs)
   // using linear interpolation so expressive bends never flatten into horizontal plateaus.
   const maxGapFrames = Math.round(tuning.dropoutBridgeMs / 1000 / Math.max(0.004, hopSec));
-  const maxBridgeSemitones = 0.65 + (tuning.stability / 100) * 0.35; // ~0.65 to 1.00 semitones
+  const maxBridgeSemitones = 0.75 + (tuning.stability / 100) * 0.45; // ~0.75 to 1.20 semitones
 
   if (maxGapFrames >= 1) {
     let i = 0;
@@ -1119,17 +1332,21 @@ export function segmentAnalysisToNotes(
         const rightMidi = workMidi[gapEnd];
         const pitchDiff = Math.abs(rightMidi - leftMidi);
         const gapSec = gapLen * hopSec;
-        // Never bridge across a true silence/breath dip between re-sung identical pitches ("la-la-la")
+        // Never bridge across a real silence/breath dip or sharp consonant re-articulation
         let hasRealSilenceDip = false;
         if (gapSec >= 0.03) {
           const leftRms = vocalRms[Math.max(0, gapStart - 2)] || vocalRms[gapStart - 1] || 0;
           const rightRms = vocalRms[Math.min(n - 1, gapEnd + 1)] || vocalRms[gapEnd] || 0;
           const refRms = Math.min(leftRms, rightRms);
           let minGapRms = Infinity;
+          let maxFlux = 0;
           for (let g = gapStart; g < gapEnd; g++) {
             if (vocalRms[g] < minGapRms) minGapRms = vocalRms[g];
+            if (onsetFlux && onsetFlux[g] > maxFlux) maxFlux = onsetFlux[g];
           }
           if (refRms > 0.06 && minGapRms < refRms * 0.4) {
+            hasRealSilenceDip = true;
+          } else if (maxFlux >= 0.72 && gapSec >= 0.045) {
             hasRealSilenceDip = true;
           }
         }
@@ -1159,9 +1376,9 @@ export function segmentAnalysisToNotes(
     }
   }
 
-  // Stage C: Segment continuous voiced frames into sustained notes with isolated pending-break hysteresis
-  // (divergent frames are buffered separately so they never pollute the current note's median anchor).
-  const splitThreshold = 0.52 + (tuning.stability / 100) * 0.42; // 0.52 to 0.94 st (0.76 st at default stability=58)
+  // Stage C: Segment continuous voiced frames into sustained notes with vibrato-safe hysteresis
+  // (wide rolling anchor spans ~1.5 vibrato cycles so crests/troughs never trigger false splits).
+  const splitThreshold = 0.62 + (tuning.stability / 100) * 0.46; // 0.62 to 1.08 st (~0.91 st at default 64)
   const minFrames = Math.max(2, Math.round((tuning.minNoteMs / 1000) / Math.max(0.004, hopSec)));
   const minDurSec = tuning.minNoteMs / 1000;
 
@@ -1169,6 +1386,7 @@ export function segmentAnalysisToNotes(
     startFrame: number;
     endFrame: number;
     midis: number[];
+    weights: number[];
     rmsSum: number;
     confSum: number;
   }
@@ -1188,7 +1406,6 @@ export function segmentAnalysisToNotes(
     const m = smoothed[i];
     if (m <= 0) {
       if (curr) {
-        // Flush any short trailing jitter frames into curr if close, otherwise end cleanly
         rawSegments.push(curr);
         curr = null;
       }
@@ -1201,6 +1418,7 @@ export function segmentAnalysisToNotes(
         startFrame: i,
         endFrame: i + 1,
         midis: [m],
+        weights: [Math.max(0.05, vocalRms[i])],
         rmsSum: vocalRms[i],
         confSum: confidence[i],
       };
@@ -1208,20 +1426,23 @@ export function segmentAnalysisToNotes(
       continue;
     }
 
-    const anchor = rollingMedian(curr.midis, 12);
+    const anchor = rollingMedian(curr.midis, 28);
     const diff = Math.abs(m - anchor);
-    if (diff >= splitThreshold) {
+    // Allow expressive onset scoops (within first ~120ms) to glide onto the sustained note center
+    const isInitialScoop = curr.midis.length <= 12 && diff <= 1.65;
+    if (diff >= splitThreshold && !isInitialScoop) {
       pendingFrames.push({ frame: i, midi: m, rms: vocalRms[i], conf: confidence[i] });
-      // Require 3 consecutive divergent frames (~30ms) to split, keeping vibrato/scoops intact
-      // while cleanly separating real 1-semitone and 2-semitone melodic steps.
-      if (pendingFrames.length >= 3) {
+      const neededPending = diff >= 1.8 ? 3 : diff >= 1.35 ? 4 : 6;
+      if (pendingFrames.length >= neededPending) {
         rawSegments.push(curr);
         const firstP = pendingFrames[0];
         let seedRms = 0;
         let seedConf = 0;
         const seedMidis: number[] = [];
+        const seedWeights: number[] = [];
         for (const pf of pendingFrames) {
           seedMidis.push(pf.midi);
+          seedWeights.push(Math.max(0.05, pf.rms));
           seedRms += pf.rms;
           seedConf += pf.conf;
         }
@@ -1229,16 +1450,17 @@ export function segmentAnalysisToNotes(
           startFrame: firstP.frame,
           endFrame: i + 1,
           midis: seedMidis,
+          weights: seedWeights,
           rmsSum: seedRms,
           confSum: seedConf,
         };
         pendingFrames = [];
       }
     } else {
-      // Returned inside current note pitch band -> absorb any pending micro-excursion back into curr
       if (pendingFrames.length > 0) {
         for (const pf of pendingFrames) {
           curr.midis.push(pf.midi);
+          curr.weights.push(Math.max(0.05, pf.rms));
           curr.rmsSum += pf.rms;
           curr.confSum += pf.conf;
         }
@@ -1246,6 +1468,7 @@ export function segmentAnalysisToNotes(
       }
       curr.endFrame = i + 1;
       curr.midis.push(m);
+      curr.weights.push(Math.max(0.05, vocalRms[i]));
       curr.rmsSum += vocalRms[i];
       curr.confSum += confidence[i];
     }
@@ -1268,6 +1491,7 @@ export function segmentAnalysisToNotes(
         if (Math.abs(pm - sm) <= 2.2) {
           prev.endFrame = seg.endFrame;
           prev.midis.push(...seg.midis);
+          prev.weights.push(...seg.weights);
           prev.rmsSum += seg.rmsSum;
           prev.confSum += seg.confSum;
         }
@@ -1278,36 +1502,38 @@ export function segmentAnalysisToNotes(
     const prev = merged[merged.length - 1];
     if (prev) {
       const gapSec = (seg.startFrame - prev.endFrame) * hopSec;
-      const prevPitch = Math.round(rollingMedian(prev.midis, 8));
-      const currPitch = Math.round(rollingMedian(seg.midis, 8));
-      // Guard against merging distinct re-articulated syllables ("la-la-la" / "I-I-I")
-      // by checking whether vocal RMS dipped sharply inside the gap or at the onset boundary.
+      const prevPitch = Math.round(rollingMedian(prev.midis, 8) - tuningShiftSemis);
+      const currPitch = Math.round(rollingMedian(seg.midis, 8) - tuningShiftSemis);
+      // Guard against merging distinct re-articulated syllables ("la-la-la" / consonant attacks)
       let hasOnsetDip = false;
       if (gapSec >= 0.03 && prev.endFrame < seg.startFrame) {
         const prevAvgRms = prev.rmsSum / Math.max(1, prev.endFrame - prev.startFrame);
         const currAvgRms = seg.rmsSum / Math.max(1, seg.endFrame - seg.startFrame);
         const refRms = Math.min(prevAvgRms, currAvgRms);
         let minGapRms = Infinity;
+        let maxFlux = 0;
         for (let g = prev.endFrame; g < seg.startFrame; g++) {
           if (vocalRms[g] < minGapRms) minGapRms = vocalRms[g];
+          if (onsetFlux && onsetFlux[g] > maxFlux) maxFlux = onsetFlux[g];
         }
-        if (refRms > 0.08 && minGapRms < refRms * 0.44) {
+        if ((refRms > 0.08 && minGapRms < refRms * 0.44) || (maxFlux >= 0.72 && gapSec >= 0.045)) {
           hasOnsetDip = true;
         }
       }
       if (!hasOnsetDip && gapSec <= samePitchMergeSec && Math.abs(prevPitch - currPitch) === 0) {
         prev.endFrame = seg.endFrame;
         prev.midis.push(...seg.midis);
+        prev.weights.push(...seg.weights);
         prev.rmsSum += seg.rmsSum;
         prev.confSum += seg.confSum;
         continue;
       }
     }
 
-    merged.push({ ...seg, midis: [...seg.midis] });
+    merged.push({ ...seg, midis: [...seg.midis], weights: [...seg.weights] });
   }
 
-  // Stage E: Convert to ExtractedPitchNote with NO upper duration cap
+  // Stage E: Convert to ExtractedPitchNote with energy-weighted pitch centers & NO upper duration cap
   const notes: ExtractedPitchNote[] = [];
   let minMidi = 127;
   let maxMidi = 0;
@@ -1317,20 +1543,39 @@ export function segmentAnalysisToNotes(
   for (const seg of merged) {
     const startSec = seg.startFrame * hopSec;
     const durationSec = Math.max(minDurSec, (seg.endFrame - seg.startFrame) * hopSec);
-    const sortedMidis = [...seg.midis].sort((a, b) => a - b);
-    const medianMidi = sortedMidis[Math.floor(sortedMidis.length / 2)] ?? 60;
+    // Energy-weighted median locks squarely onto the sung vowel core instead of quiet scoop/fall tails
+    const pairs = seg.midis.map((mv, idx) => ({
+      midi: mv - tuningShiftSemis,
+      w: seg.weights[idx] ?? 1,
+    }));
+    pairs.sort((a, b) => a.midi - b.midi);
+    const totalW = pairs.reduce((s, p) => s + p.w, 0) || 1;
+    let accum = 0;
+    let medianMidi = pairs[Math.floor(pairs.length / 2)]?.midi ?? 60;
+    for (const p of pairs) {
+      accum += p.w;
+      if (accum >= totalW * 0.5) {
+        medianMidi = p.midi;
+        break;
+      }
+    }
     let midiPitch = Math.round(medianMidi);
     if (tuning.snapScaleKey) {
       midiPitch = quantizeMidiToScale(midiPitch, tuning.snapScaleKey);
     }
     midiPitch = Math.max(36, Math.min(96, midiPitch));
 
-    const { pitchPoints, vibrato } = measureVibratoAndContour(seg.midis, midiPitch, hopSec);
+    const detunedMidis = tuningShiftSemis !== 0
+      ? seg.midis.map((mv) => mv - tuningShiftSemis)
+      : seg.midis;
+    const { pitchPoints, vibrato } = measureVibratoAndContour(detunedMidis, midiPitch, hopSec);
     const frameLen = Math.max(1, seg.endFrame - seg.startFrame);
     const avgRms = seg.rmsSum / frameLen;
     const avgConf = seg.confSum / frameLen;
-    // Skip very weak low-confidence residual backing-track ghosts during silent gaps
+    // Skip very weak low-confidence ghosts or short quiet residual backing-track blips
     if (avgConf < 0.34 && avgRms < 0.28) continue;
+    if (durationSec <= 0.15 && avgRms < 0.15) continue;
+    if (durationSec <= 0.22 && avgConf < 0.45 && avgRms < 0.25) continue;
     const velocity = Math.max(52, Math.min(122, Math.round(58 + Math.min(1, avgRms * 1.4) * 60)));
 
     const startBeat = Number((startSec * beatsPerSec).toFixed(3));
@@ -1354,18 +1599,33 @@ export function segmentAnalysisToNotes(
     });
   }
 
-  // Ensure strictly non-overlapping sequential start times while preserving full sustains
+  // Ensure strictly non-overlapping sequential start times while preserving full sustains,
+  // and gently heal tiny mid-phrase legato gaps so connected syllables do not sound choppy/staccato.
   for (let i = 1; i < notes.length; i++) {
     const prev = notes[i - 1];
     const currNote = notes[i];
     if (
       typeof prev.startSec === 'number' &&
       typeof prev.durationSec === 'number' &&
-      typeof currNote.startSec === 'number' &&
-      prev.startSec + prev.durationSec > currNote.startSec
+      typeof currNote.startSec === 'number'
     ) {
-      prev.durationSec = Number(Math.max(0.05, currNote.startSec - prev.startSec).toFixed(4));
-      prev.durationBeats = Number(Math.max(0.08, prev.durationSec * beatsPerSec).toFixed(3));
+      const prevEnd = prev.startSec + prev.durationSec;
+      if (prevEnd > currNote.startSec) {
+        prev.durationSec = Number(Math.max(0.05, currNote.startSec - prev.startSec).toFixed(4));
+        prev.durationBeats = Number(Math.max(0.08, prev.durationSec * beatsPerSec).toFixed(3));
+      } else {
+        const gapSec = currNote.startSec - prevEnd;
+        const samePitch = prev.midiPitch === currNote.midiPitch;
+        // Close short consonant/isolation gaps inside phrases (<= 160ms on different pitches,
+        // <= 85ms with a tiny 10ms re-attack cushion on identical pitches so "la-la-la" stays distinct).
+        const maxHealGap = samePitch ? 0.085 : 0.16;
+        if (gapSec > 0.008 && gapSec <= maxHealGap) {
+          const cushion = samePitch ? 0.012 : 0;
+          const healedEnd = Math.max(prevEnd, currNote.startSec - cushion);
+          prev.durationSec = Number((healedEnd - prev.startSec).toFixed(4));
+          prev.durationBeats = Number(Math.max(0.08, prev.durationSec * beatsPerSec).toFixed(3));
+        }
+      }
     }
   }
 
@@ -1427,6 +1687,7 @@ export function segmentAnalysisToNotes(
     },
     analysis,
     tuning,
+    tuningOffsetCents: analysis.tuningOffsetCents,
   };
 }
 
@@ -1518,7 +1779,7 @@ export async function extractVocalPitchFromStereoOrMono(
   const maxHz = options.maxVocalHz ?? 1120;
   const tauMin = Math.max(2, Math.floor(sr / maxHz));
   const tauMax = Math.max(tauMin + 8, Math.ceil(sr / minHz));
-  const frameSize = Math.max(tauMax * 2 + 16, Math.round(sr * 0.042)); // ~42ms window
+  const frameSize = Math.max(tauMax * 2 + 16, Math.round(sr * 0.052)); // ~52ms window for steady low-note YIN
   const frameCount = Math.max(0, Math.floor((vocalMono.length - frameSize) / hopSize));
 
   const rmsRaw = computeRmsEnvelope(vocalMono, frameSize, hopSize);
@@ -1529,41 +1790,61 @@ export async function extractVocalPitchFromStereoOrMono(
   const energyMask = new Float32Array(frameCount);
   const activeDenom = Math.max(1e-5, p90Rms - p20Rms * 0.5);
 
+  let inVoicedTail = false;
   for (let f = 0; f < frameCount; f++) {
     const r = rmsRaw[f] ?? 0;
     const rel = Math.max(0, Math.min(1, (r - p20Rms * 0.25) / activeDenom));
     normRms[f] = Math.max(0, Math.min(1, r / Math.max(1e-5, p90Rms)));
-    const gateFrac = isPreIsolated && isStereoMix ? 0.13 : 0.035;
-    energyMask[f] = r < Math.max(0.0025, p90Rms * gateFrac) ? 0 : Math.min(1, Math.pow(rel, 0.5));
-  }
-
-  // Formant gate only on stereo commercial mixes (hard-gates pure kick/bass intros
-  // while keeping quiet/breathy opening vocal phrases intact).
-  let formantMask: Float32Array | null = null;
-  if (isStereoMix) {
-    // On already-isolated stems (Deep DSP or local Demucs/audio-separator), compare
-    // formant vs low-end within the isolated stem itself so loud raw kick/bass cannot
-    // mute a cleanly separated vocal stem.
-    const ratioRef = isPreIsolated ? vocalMono : fullBandMono;
-    const ratios = computeVocalFormantRatios(ratioRef, vocalMono, sr, frameSize, hopSize);
-    formantMask = new Float32Array(frameCount);
-    for (let f = 0; f < frameCount; f++) {
-      const ratio = ratios[f] ?? 0;
-      formantMask[f] =
-        ratio < 0.22 ? 0.0 : ratio < 0.36 ? 0.42 + ((ratio - 0.22) / 0.14) * 0.58 : 1.0;
+    const enterFrac = isPreIsolated ? (isStereoMix ? 0.18 : 0.18) : 0.038;
+    const armFrac = isPreIsolated ? 0.42 : 0.08;
+    const holdFrac = isPreIsolated ? 0.055 : 0.024;
+    const thresh = Math.max(0.0018, p90Rms * (inVoicedTail ? holdFrac : enterFrac));
+    if (r >= thresh) {
+      if (r >= p90Rms * armFrac) inVoicedTail = true;
+      energyMask[f] = Math.min(1, Math.pow(rel, 0.45));
+    } else {
+      inVoicedTail = false;
+      energyMask[f] = 0;
     }
   }
 
-  report('Tracking pitch candidates', 38);
+  // Formant gate only on stereo commercial mixes
+  let formantMask: Float32Array | null = null;
+  if (isStereoMix) {
+    const ratioRef = isPreIsolated ? vocalMono : fullBandMono;
+    const ratios = computeVocalFormantRatios(ratioRef, vocalMono, sr, frameSize, hopSize);
+    formantMask = new Float32Array(frameCount);
+    const fLo = isPreIsolated ? 0.2 : 0.22;
+    const fHi = isPreIsolated ? 0.32 : 0.36;
+    const fBase = isPreIsolated ? 0.48 : 0.42;
+    for (let f = 0; f < frameCount; f++) {
+      const ratio = ratios[f] ?? 0;
+      formantMask[f] =
+        ratio < fLo ? 0.0 : ratio < fHi ? fBase + ((ratio - fLo) / (fHi - fLo)) * (1 - fBase) : 1.0;
+    }
+  }
+
+  report('Tracking hybrid pYIN & harmonic salience', 36);
   const diffBuf = new Float32Array(tauMax + 2);
   const cmndBuf = new Float32Array(tauMax + 2);
   const frameCandidates: PyinCandidate[][] = new Array(frameCount);
 
-  const yieldEvery = options.lowSpecFast ? 120 : 160;
+  // Per-frame FFT buffers for hybrid harmonic salience fusion & consonant onset flux
+  const specHzPerBin = sr / SPEC_FFT_SIZE;
+  const specActiveBins = Math.min(SPEC_FFT_SIZE / 2 + 1, Math.ceil(6200 / specHzPerBin));
+  const consLoBin = Math.max(2, Math.floor(1600 / specHzPerBin));
+  const consHiBin = Math.min(specActiveBins - 1, Math.ceil(5800 / specHzPerBin));
+  const specRe = new Float32Array(SPEC_FFT_SIZE);
+  const specIm = new Float32Array(SPEC_FFT_SIZE);
+  const magRow = new Float32Array(specActiveBins);
+  const prevLogCons = new Float32Array(consHiBin - consLoBin + 1);
+  const onsetFluxRaw = new Float32Array(frameCount);
+
+  const yieldEvery = options.lowSpecFast ? 110 : 140;
   for (let f = 0; f < frameCount; f++) {
     if (f > 0 && f % yieldEvery === 0) {
       checkAbort();
-      report('Tracking pitch candidates', 38 + Math.round((f / Math.max(1, frameCount)) * 38));
+      report('Tracking hybrid pYIN & harmonic salience', 36 + Math.round((f / Math.max(1, frameCount)) * 40));
       await yieldFrame();
     }
     const startOffset = f * hopSize;
@@ -1571,7 +1852,7 @@ export async function extractVocalPitchFromStereoOrMono(
       frameCandidates[f] = [];
       continue;
     }
-    frameCandidates[f] = extractPyinFrameCandidates(
+    const rawCands = extractPyinFrameCandidates(
       vocalMono,
       startOffset,
       frameSize,
@@ -1583,11 +1864,153 @@ export async function extractVocalPitchFromStereoOrMono(
       minHz,
       maxHz
     );
+
+    // Compute per-frame Hann FFT magnitude for harmonic salience fusion & consonant flux
+    const center = startOffset + (frameSize >> 1);
+    const fftStart = center - (SPEC_FFT_SIZE >> 1);
+    for (let i = 0; i < SPEC_FFT_SIZE; i++) {
+      const idx = fftStart + i;
+      specRe[i] = idx >= 0 && idx < vocalMono.length ? vocalMono[idx] * specHann[i] : 0;
+      specIm[i] = 0;
+    }
+    specFftForward(specRe, specIm);
+    for (let k = 0; k < specActiveBins; k++) {
+      magRow[k] = Math.hypot(specRe[k], specIm[k]);
+    }
+
+    // Consonant/re-articulation positive log-magnitude spectral flux
+    let flux = 0;
+    for (let k = consLoBin; k <= consHiBin; k++) {
+      const lc = Math.log1p(magRow[k] * 18);
+      const bi = k - consLoBin;
+      const d = lc - prevLogCons[bi];
+      if (d > 0) flux += d;
+      prevLogCons[bi] = lc;
+    }
+    onsetFluxRaw[f] = flux / Math.max(1, consHiBin - consLoBin + 1);
+
+    // Fuse harmonic salience evidence into each pYIN candidate
+    if (rawCands.length > 0) {
+      for (const c of rawCands) {
+        const salInfo = scoreCandidateHarmonicSalience(magRow, specActiveBins, specHzPerBin, c.midi);
+        const salFactor = 0.72 + 0.44 * salInfo.salience;
+        // Gently dampen octave-up candidate only when a genuine harmonic sub-fundamental exists
+        const subPenalty = salInfo.hasStrongSubFundamental ? 0.78 : 1.0;
+        c.prob = Math.max(0.01, Math.min(0.99, c.prob * salFactor * subPenalty));
+      }
+      rawCands.sort((a, b) => b.prob - a.prob);
+    }
+    frameCandidates[f] = rawCands;
   }
 
-  report('Decoding optimal melody path', 82);
+  // Normalize consonant onset flux to [0..1]
+  const sortedFlux = Array.from(onsetFluxRaw).filter((v) => v > 0).sort((a, b) => a - b);
+  const p98Flux = sortedFlux[Math.floor(sortedFlux.length * 0.98)] ?? 1e-4;
+  const onsetFlux = new Float32Array(frameCount);
+  if (p98Flux > 1e-5) {
+    for (let f = 0; f < frameCount; f++) {
+      onsetFlux[f] = Math.min(1, onsetFluxRaw[f] / p98Flux);
+    }
+  }
+
+  // Estimate global song tuning offset (handles A=432 Hz or ±35c pitch-shifted previews cleanly)
+  const tuningOffsetCents = estimateGlobalTuningOffsetCents(frameCandidates, energyMask);
+
+  report('Decoding adaptive register melody path', 80);
   await yieldFrame();
-  const decoded = decodeViterbiMelody(frameCandidates, energyMask, formantMask);
+  // Pass 1: Full-range Viterbi to locate the singer's natural register
+  const pass1 = decodeViterbiMelody(frameCandidates, energyMask, formantMask, null);
+
+  // Build adaptive register range from high-clarity voiced frames
+  const clearMidis: number[] = [];
+  for (let f = 0; f < frameCount; f++) {
+    if (pass1.midiTrace[f] > 0 && pass1.confidence[f] >= 0.68 && energyMask[f] >= 0.35) {
+      clearMidis.push(pass1.midiTrace[f]);
+    }
+  }
+  let decoded = pass1;
+  let regLo = 0;
+  let regHi = 0;
+  if (clearMidis.length >= 24) {
+    clearMidis.sort((a, b) => a - b);
+    const q12 = clearMidis[Math.floor(clearMidis.length * 0.12)] ?? 50;
+    const q88 = clearMidis[Math.floor(clearMidis.length * 0.88)] ?? 74;
+    if (q88 - q12 <= 22) {
+      regLo = q12;
+      regHi = q88;
+      // Pass 2: Re-decode with gentle adaptive register prior to crush stray octave flips
+      decoded = decodeViterbiMelody(frameCandidates, energyMask, formantMask, {
+        lowMidi: q12,
+        highMidi: q88,
+      });
+    }
+  }
+
+  // Post-Viterbi isolated short octave-error repair:
+  // 1) If a short run (<= 26 frames, ~260ms) leaps ±10..14.5 st away from both neighbors that agree
+  //    within 5 st of each other, snap it back to the neighbor octave.
+  // 2) If a short phrase-edge run sits outside the adaptive register while ±12 lands cleanly inside
+  //    and within 5 st of the adjacent in-register phrase note, snap it back.
+  let rStart = 0;
+  while (rStart < frameCount) {
+    if (decoded.midiTrace[rStart] <= 0) {
+      rStart++;
+      continue;
+    }
+    let rEnd = rStart;
+    while (
+      rEnd < frameCount &&
+      decoded.midiTrace[rEnd] > 0 &&
+      Math.abs(decoded.midiTrace[rEnd] - decoded.midiTrace[rStart]) <= 3
+    ) {
+      rEnd++;
+    }
+    const runLen = rEnd - rStart;
+    const runM = decoded.midiTrace[rStart];
+    if (runLen >= 1 && runLen <= 26) {
+      let prevM = 0;
+      for (let p = rStart - 1; p >= Math.max(0, rStart - 35); p--) {
+        if (decoded.midiTrace[p] > 0) {
+          prevM = decoded.midiTrace[p];
+          break;
+        }
+      }
+      let nextM = 0;
+      for (let q = rEnd; q < Math.min(frameCount, rEnd + 35); q++) {
+        if (decoded.midiTrace[q] > 0) {
+          nextM = decoded.midiTrace[q];
+          break;
+        }
+      }
+      let shift = 0;
+      if (prevM > 0 && nextM > 0 && Math.abs(prevM - nextM) <= 5) {
+        const refM = 0.5 * (prevM + nextM);
+        const diff = runM - refM;
+        if (Math.abs(diff) >= 10 && Math.abs(diff) <= 14.5) {
+          shift = diff > 0 ? -12 : 12;
+        }
+      } else if (regHi > regLo && runLen <= 24) {
+        const anchorM = prevM > 0 ? prevM : nextM;
+        const outsideReg = runM < regLo - 2.5 || runM > regHi + 2.5;
+        if (anchorM > 0 && outsideReg && anchorM >= regLo - 2 && anchorM <= regHi + 2) {
+          const diff = runM - anchorM;
+          if (Math.abs(diff) >= 10 && Math.abs(diff) <= 14.5) {
+            const candShift = diff > 0 ? -12 : 12;
+            const shifted = runM + candShift;
+            if (shifted >= regLo - 2 && shifted <= regHi + 2) {
+              shift = candShift;
+            }
+          }
+        }
+      }
+      if (shift !== 0) {
+        for (let k = rStart; k < rEnd; k++) {
+          decoded.midiTrace[k] = Math.max(36, Math.min(88, decoded.midiTrace[k] + shift));
+        }
+      }
+    }
+    rStart = rEnd;
+  }
 
   // Flag sudden octave-band leaps (10..14 st) and very low-clarity voiced frames for preview diagnostics
   const octaveJumpFlags = new Uint8Array(frameCount);
@@ -1620,6 +2043,8 @@ export async function extractVocalPitchFromStereoOrMono(
     vocalRms: normRms,
     confidence: decoded.confidence,
     octaveJumpFlags,
+    onsetFlux,
+    tuningOffsetCents,
     detectedBpm,
     detectedTimeSignature,
     isStereoMix,

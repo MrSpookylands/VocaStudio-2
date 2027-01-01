@@ -2,6 +2,21 @@ import type { PatchNoteEntry } from '../types/studio';
 
 export const PATCH_NOTES: PatchNoteEntry[] = [
   {
+    version: '2.1.0',
+    date: 'Jan 1, 2027',
+    title: 'Copy Vocal Pitch Overhaul (BETA): Vibrato-Safe Continuity, Maximum Isolation & Expressive Export',
+    summary:
+      'Focused pure-DSP upgrade to Copy Vocal Pitch for 30-second song previews and full mixes: eliminated choppy splits on held and vibrato-rich notes, softened quiet-frame gates so sung tails ring out naturally, separated slow bends from vibrato for smoother Synthesizer V export, added Maximum Isolation mode with 22.05 kHz pitch tracking, and added isolated vocal A/B/C diagnostic playback.',
+    changes: [
+      'Fixed held and vibrato-rich notes splitting into short choppy segments by widening the rolling-median pitch anchor, adding graduated split confirmation and onset scoop absorption, and keeping natural vibrato intact inside a single unbroken note.',
+      'Replaced single-threshold quiet gating with a dual-threshold vocal tail hold and relaxed post-isolation noise-floor and dereverb floors so natural phrase endings fade out smoothly without letting weak kick or guitar intro bleed creep in.',
+      'Upgraded pitch contours with 3-tap smoothing, higher sample density, and clean separation between slow scoops/glides and measured vibrato depth and rate so Synthesizer V does not double-stack vibrato wobble or sound robotic.',
+      'Added mid-phrase legato gap healing, rest-only zero-anchoring during pitch curve baking, a wider breath-insertion gap threshold, doubled expression-lane sampling density on short previews, and preserved Synthesizer V glottis transitions during export.',
+      'Added pure-DSP Maximum Isolation mode with decay-aware multi-tap dereverberation, longer-horizon steady-chord attenuation for loud guitars and keys, 22.05 kHz pitch tracking, and a silence-dip guard so re-sung syllables stay cleanly separated.',
+      'Added contour-preserving split and merge alignment plus diagnostic A/B/C audition (Original, Isolated Vocal, Removed Backing, Pitch Guide, and Vocal + Guide) with clarity and octave-jump overlays inside the Pitch Preview modal (BETA).',
+    ],
+  },
+  {
     version: '2.0.0',
     date: 'Dec 22, 2026',
     title: 'Rebuilt pYIN + Viterbi Vocal Pitch Engine (BETA), Multi-Site Lyric Consensus & Full-Lyric Preservation',

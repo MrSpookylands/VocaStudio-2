@@ -4,6 +4,7 @@ import {
   dialog,
   ipcMain,
   Menu,
+  net,
   shell,
   type IpcMainInvokeEvent,
   type MenuItemConstructorOptions,
@@ -377,6 +378,20 @@ async function createMainWindow(): Promise<void> {
 }
 
 function registerIpcHandlers(): void {
+  // Uses Chromium's BoringSSL TLS stack + HTTP/2 framing instead of Node's undici
+  // so residential users are not fingerprinted/blocked by lyric sites. Cookie-free.
+  const desktopFetch: typeof fetch = (input, init) => {
+    const reqInit: RequestInit & { bypassCustomProtocolHandlers?: boolean } = {
+      ...init,
+      credentials: 'omit',
+      bypassCustomProtocolHandlers: true,
+    };
+    return net.fetch(
+      typeof input === 'string' || input instanceof URL ? input.toString() : input.url,
+      reqInit
+    );
+  };
+
   ipcMain.handle(
     'vocastudio:song-resolve',
     async (
@@ -384,7 +399,10 @@ function registerIpcHandlers(): void {
       params: { url?: string; query?: string; title?: string; artist?: string }
     ) => {
       validateIpcSender(event);
-      return await resolveSongLinkOrQuery(params || {});
+      return await resolveSongLinkOrQuery(params || {}, {
+        customFetch: desktopFetch,
+        runtime: 'desktop',
+      });
     }
   );
 
@@ -395,7 +413,7 @@ function registerIpcHandlers(): void {
       if (typeof rawUrl !== 'string' || !rawUrl.trim()) {
         throw new Error('Missing audio stream URL.');
       }
-      const fetched = await safeFetchBinary(rawUrl);
+      const fetched = await safeFetchBinary(rawUrl, undefined, desktopFetch);
       return {
         contentType: fetched.contentType,
         data: new Uint8Array(fetched.data),

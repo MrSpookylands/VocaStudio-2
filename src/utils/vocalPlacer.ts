@@ -798,10 +798,10 @@ export function placeVocalArrangement(options: PlacementOptions): {
         prev &&
         breathRule !== 'off' &&
         (tok.isLineStart || breathRule === 'minimal') &&
-        startBeat - (prev.startBeat + prev.durationBeats) >= 0.42
+        startBeat - (prev.startBeat + prev.durationBeats) >= 0.65
       ) {
         const brDur = Math.min(
-          0.42,
+          0.38,
           startBeat - (prev.startBeat + prev.durationBeats)
         );
         placedNotes.push(
@@ -1276,7 +1276,7 @@ export function placeVocalArrangement(options: PlacementOptions): {
     ];
     const span = tmpl.max - tmpl.min;
     const sung = placedNotes.filter((n) => !n.isBreath);
-    const step = Math.max(1, Math.floor(sung.length / 12));
+    const step = Math.max(1, Math.floor(sung.length / 24));
 
     for (let i = 0; i < sung.length; i += step) {
       const n = sung[i];

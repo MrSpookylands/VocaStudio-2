@@ -1160,9 +1160,9 @@ export function SongImportPanel({
           </div>
           <span className="text-[10px] font-mono text-[#64748B] shrink-0">
             {isolationEngine === 'max-dsp'
-              ? '25–90s'
+              ? '15–35s'
               : isolationEngine === 'deep-dsp'
-              ? '12–45s'
+              ? '8–25s'
               : isolationEngine === 'fast-dsp'
               ? '1–3s'
               : 'CLI'}
@@ -1179,7 +1179,7 @@ export function SongImportPanel({
             onChange={(e) => setIsolationEngine(e.target.value as VocalIsolationEngine)}
             className="w-full px-2.5 py-1.5 rounded-md bg-[#0B0E14] border border-[#242D3D] text-[11px] text-[#F1F5F9] focus:outline-none focus:border-[#38BDF8] disabled:opacity-50"
           >
-            <option value="max-dsp">Maximum Isolation (Recommended · Multi-Pass HPSS + Chord + REPET-SIM)</option>
+            <option value="max-dsp">Maximum Isolation (Recommended · 4096 FFT + 2-Pass HPSS + REPET-SIM + Salience Comb)</option>
             <option value="deep-dsp">Balanced Deep DSP (STFT + HPSS + REPET-SIM + Dereverb)</option>
             <option value="fast-dsp">Fast DSP (Lightweight Mid/Side)</option>
             {desktopMode && (
@@ -1445,6 +1445,11 @@ export function SongImportPanel({
                 {lastPitchResult.isolationMeta.engineLabel} · Cut:{' '}
                 {lastPitchResult.isolationMeta.suppressionDb.toFixed(1)} dB ·{' '}
                 {(lastPitchResult.isolationMeta.elapsedMs / 1000).toFixed(1)}s
+                {Math.abs(lastPitchResult.tuningOffsetCents ?? 0) >= 12
+                  ? ` · Tuning ${(lastPitchResult.tuningOffsetCents ?? 0) > 0 ? '+' : ''}${Math.round(
+                      lastPitchResult.tuningOffsetCents ?? 0
+                    )}c`
+                  : ''}
               </div>
             )}
             {lastWindowSummary && (

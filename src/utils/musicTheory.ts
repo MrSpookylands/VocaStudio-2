@@ -151,12 +151,13 @@ export function bakePitchCurveCentsFromNotes(
 
     if (prevEndBeat < 0) {
       pushPoint(0, 0);
-      if (nStart > 0.03) {
-        pushPoint(Math.max(0.001, nStart - 0.015), 0);
+      if (nStart > 0.05) {
+        pushPoint(Math.max(0.001, nStart - 0.02), 0);
       }
-    } else if (nStart - prevEndBeat > 0.04) {
-      pushPoint(prevEndBeat + 0.01, 0);
-      pushPoint(nStart - 0.01, 0);
+    } else if (nStart - prevEndBeat > 0.22) {
+      // Only zero-anchor across genuine rests/breaths; short legato transitions glide directly
+      pushPoint(prevEndBeat + 0.02, 0);
+      pushPoint(nStart - 0.02, 0);
     }
 
     const pts = (

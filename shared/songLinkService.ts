@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import dns from 'node:dns/promises';
 import net from 'node:net';
 import {
@@ -6,6 +7,13 @@ import {
   type LyricConsensusInfo,
   type LyricSourceAttempt,
 } from './lyricConsensus.ts';
+
+export interface SongLinkRequestOptions {
+  customFetch?: typeof fetch;
+  runtime?: 'web' | 'desktop';
+}
+
+const requestCtx = new AsyncLocalStorage<SongLinkRequestOptions>();
 
 export interface ResolvedSongPayload {
   input: string;
@@ -32,10 +40,10 @@ export interface ResolvedSongPayload {
   notice?: string;
 }
 
-const REQUEST_TIMEOUT_MS = 8500;
+const REQUEST_TIMEOUT_MS = 11000;
 const MAX_METADATA_BYTES = 1024 * 1024 * 2; // 2 MB HTML/JSON cap (Genius pages can exceed 1 MB)
 const MAX_AUDIO_PROXY_BYTES = 15 * 1024 * 1024; // 15 MB audio stream cap
-const USER_AGENT = 'VocaStudio/2.0.0 (+https://vocastudio.app)';
+const USER_AGENT = 'VocaStudio/2.1.0 (+https://vocastudio.app)';
 
 interface ItunesTrackItem {
   previewUrl?: string;
@@ -66,7 +74,49 @@ interface OdesliEntity {
   artistName?: string;
 }
 const BROWSER_USER_AGENT =
-  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36';
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+
+const BROWSER_NAV_HEADERS: Record<string, string> = {
+  'User-Agent': BROWSER_USER_AGENT,
+  Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8',
+  'Accept-Language': 'en-US,en;q=0.9',
+  'Sec-CH-UA': '"Google Chrome";v="131", "Chromium";v="131", "Not_A Brand";v="24"',
+  'Sec-CH-UA-Mobile': '?0',
+  'Sec-CH-UA-Platform': '"Windows"',
+  'Sec-Fetch-Dest': 'document',
+  'Sec-Fetch-Mode': 'navigate',
+  'Sec-Fetch-Site': 'same-origin',
+  'Sec-Fetch-User': '?1',
+  'Upgrade-Insecure-Requests': '1',
+};
+
+const BROWSER_API_HEADERS: Record<string, string> = {
+  'User-Agent': BROWSER_USER_AGENT,
+  Accept: 'application/json, text/plain, */*',
+  'Accept-Language': 'en-US,en;q=0.9',
+  'Sec-CH-UA': '"Google Chrome";v="131", "Chromium";v="131", "Not_A Brand";v="24"',
+  'Sec-CH-UA-Mobile': '?0',
+  'Sec-CH-UA-Platform': '"Windows"',
+  'Sec-Fetch-Dest': 'empty',
+  'Sec-Fetch-Mode': 'cors',
+  'Sec-Fetch-Site': 'same-origin',
+};
+
+function isBlockedResponse(status: number, bodyText: string): boolean {
+  if (status === 403 || status === 429) return true;
+  const sample = bodyText.slice(0, 12000);
+  if (
+    /just a moment\.\.\.|cf-browser-verification|challenge-platform|request\s+for\s+this\s+page\s+was\s+blocked|checking your browser before accessing/i.test(
+      sample
+    )
+  ) {
+    return true;
+  }
+  if (status === 503 && /cloudflare|attention required|ddos/i.test(sample)) {
+    return true;
+  }
+  return false;
+}
 
 const AUDIO_EXTENSIONS = /\.(mp3|wav|ogg|oga|flac|m4a|aac|opus|webm)(\?.*)?$/i;
 const LRC_EXTENSION = /\.lrc(\?.*)?$/i;
@@ -202,10 +252,11 @@ export async function safeFetchText(
   headers: Record<string, string> = {},
   maxBytes = MAX_METADATA_BYTES
 ): Promise<{ ok: boolean; status: number; text: string; contentType: string; finalUrl: string }> {
+  const activeFetch = requestCtx.getStore()?.customFetch ?? fetch;
   let currentUrl = rawUrl;
   for (let hop = 0; hop < 4; hop++) {
     const validated = await assertSafePublicUrl(currentUrl);
-    const res = await fetch(validated.toString(), {
+    const res = await activeFetch(validated.toString(), {
       method: 'GET',
       redirect: 'manual',
       signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
@@ -238,12 +289,14 @@ export async function safeFetchText(
 
 export async function safeFetchBinary(
   rawUrl: string,
-  maxBytes = MAX_AUDIO_PROXY_BYTES
+  maxBytes = MAX_AUDIO_PROXY_BYTES,
+  customFetch?: typeof fetch
 ): Promise<{ status: number; contentType: string; data: Buffer }> {
+  const activeFetch = customFetch ?? requestCtx.getStore()?.customFetch ?? fetch;
   let currentUrl = rawUrl;
   for (let hop = 0; hop < 4; hop++) {
     const validated = await assertSafePublicUrl(currentUrl);
-    const res = await fetch(validated.toString(), {
+    const res = await activeFetch(validated.toString(), {
       method: 'GET',
       redirect: 'manual',
       signal: AbortSignal.timeout(12000),
@@ -629,17 +682,12 @@ async function fetchGeniusPage(url: string): Promise<{
   const res = await safeFetchText(
     url,
     {
-      'User-Agent': BROWSER_USER_AGENT,
-      Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
-      'Accept-Language': 'en-US,en;q=0.9',
+      ...BROWSER_NAV_HEADERS,
       Referer: 'https://genius.com/',
     },
     MAX_METADATA_BYTES
   );
-  const blocked =
-    res.status === 403 ||
-    res.status === 429 ||
-    /just a moment\.\.\.|cf-browser-verification|challenge-platform/i.test(res.text);
+  const blocked = isBlockedResponse(res.status, res.text);
   if (!res.ok || blocked) {
     return { lyrics: null, title: '', artist: '', status: res.status, blocked };
   }
@@ -710,23 +758,17 @@ async function searchAndFetchGeniusLyrics(
     }
   }
 
-  // 2. Public Genius web search endpoint (works directly on residential IPs / Desktop app)
+  // 2. Public Genius web search endpoint (uses real browser headers & Chromium net on Desktop)
   if (candidates.length === 0) {
     try {
       const searchRes = await safeFetchText(
         `https://genius.com/api/search/multi?per_page=5&q=${encodeURIComponent(query)}`,
         {
-          'User-Agent': BROWSER_USER_AGENT,
-          Accept: 'application/json, text/plain, */*',
-          'Accept-Language': 'en-US,en;q=0.9',
+          ...BROWSER_API_HEADERS,
           Referer: 'https://genius.com/',
         }
       );
-      if (
-        searchRes.status === 403 ||
-        searchRes.status === 429 ||
-        /cf-browser-verification|challenge-platform/i.test(searchRes.text)
-      ) {
+      if (isBlockedResponse(searchRes.status, searchRes.text)) {
         wasBlocked = true;
       } else if (searchRes.ok) {
         const data = JSON.parse(searchRes.text);
@@ -774,38 +816,85 @@ async function searchAndFetchGeniusLyrics(
         };
       }
     } catch {
-      // Continue cleanly to fallback
+      // Continue cleanly to direct slug fallback
+    }
+  }
+
+  // 3. Direct Genius slug fallback (bypasses blocked/empty /api/search/multi endpoint)
+  if (artist && title) {
+    const tSlug = slugifyHyphen(title);
+    const aSlugFull = slugifyHyphen(artist);
+    const aSlugNoThe = slugifyHyphen(artist.replace(/^the\s+/i, ''));
+    const slugArtists = aSlugNoThe && aSlugNoThe !== aSlugFull
+      ? [aSlugFull, aSlugNoThe]
+      : [aSlugFull];
+    for (const aSlug of slugArtists) {
+      if (!aSlug || !tSlug) continue;
+      const slugUrl = `https://genius.com/${aSlug}-${tSlug}-lyrics`;
+      if (!isAllowedGeniusSongUrl(slugUrl)) continue;
+      try {
+        const page = await fetchGeniusPage(slugUrl);
+        if (page.blocked) wasBlocked = true;
+        if (page.lyrics) {
+          return {
+            lyrics: page.lyrics,
+            url: slugUrl,
+            title: page.title || title,
+            artist: page.artist || artist,
+          };
+        }
+      } catch {
+        // Ignore single slug error
+      }
     }
   }
 
   return { lyrics: null, blocked: wasBlocked };
 }
 
-async function queryLyricsOvh(title: string, artist: string): Promise<{ lyrics: string | null; status: 'matched' | 'empty' | 'error' }> {
+async function queryLyricsOvh(
+  title: string,
+  artist: string
+): Promise<{ lyrics: string | null; status: 'matched' | 'blocked' | 'empty' | 'error' }> {
   if (!title || !artist) return { lyrics: null, status: 'empty' };
-  try {
-    const res = await safeFetchText(
-      `https://api.lyrics.ovh/v1/${encodeURIComponent(artist)}/${encodeURIComponent(title)}`
-    );
-    if (res.ok && res.text) {
-      const data = JSON.parse(res.text);
-      const raw = typeof data?.lyrics === 'string' ? data.lyrics.trim() : '';
-      if (raw.length >= 16) {
-        return {
-          lyrics: raw
-            .replace(/\r\n/g, '\n')
-            .replace(/^Paroles de la chanson[^\n]*\n+/i, '')
-            .replace(/\n{3,}/g, '\n\n')
-            .trim(),
-          status: 'matched',
-        };
+  const cleanTitle = title.replace(/[’‘]/g, "'").replace(/\s*\([^)]*\)\s*$/g, '').trim() || title;
+  const artistVariants = [artist.replace(/[’‘]/g, "'").trim()];
+  const noThe = artistVariants[0].replace(/^the\s+/i, '').trim();
+  if (noThe && noThe !== artistVariants[0]) artistVariants.push(noThe);
+
+  let sawBlocked = false;
+  let sawError = false;
+  for (const a of artistVariants) {
+    try {
+      const res = await safeFetchText(
+        `https://api.lyrics.ovh/v1/${encodeURIComponent(a)}/${encodeURIComponent(cleanTitle)}`
+      );
+      if (isBlockedResponse(res.status, res.text)) {
+        sawBlocked = true;
+        continue;
       }
-      return { lyrics: null, status: 'empty' };
+      if (res.ok && res.text) {
+        const data = JSON.parse(res.text);
+        const raw = typeof data?.lyrics === 'string' ? data.lyrics.trim() : '';
+        if (raw.length >= 16) {
+          return {
+            lyrics: raw
+              .replace(/\r\n/g, '\n')
+              .replace(/^Paroles de la chanson[^\n]*\n+/i, '')
+              .replace(/\n{3,}/g, '\n\n')
+              .trim(),
+            status: 'matched',
+          };
+        }
+      }
+    } catch {
+      sawError = true;
     }
-    return { lyrics: null, status: 'empty' };
-  } catch {
-    return { lyrics: null, status: 'error' };
   }
+  return {
+    lyrics: null,
+    status: sawBlocked ? 'blocked' : sawError ? 'error' : 'empty',
+  };
 }
 
 function slugifyAlphaNum(raw: string): string {
@@ -867,18 +956,12 @@ async function queryAzLyrics(
       const res = await safeFetchText(
         `https://www.azlyrics.com/lyrics/${encodeURIComponent(aSlug)}/${encodeURIComponent(titleSlug)}.html`,
         {
-          'User-Agent': BROWSER_USER_AGENT,
-          Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
-          'Accept-Language': 'en-US,en;q=0.9',
+          ...BROWSER_NAV_HEADERS,
           Referer: 'https://www.azlyrics.com/',
         },
         MAX_METADATA_BYTES
       );
-      if (
-        res.status === 403 ||
-        res.status === 429 ||
-        /cf-browser-verification|request\s+for\s+this\s+page\s+was\s+blocked/i.test(res.text)
-      ) {
+      if (isBlockedResponse(res.status, res.text)) {
         sawBlocked = true;
         continue;
       }
@@ -905,41 +988,47 @@ async function querySongLyrics(
   artist: string
 ): Promise<{ lyrics: string | null; status: 'matched' | 'blocked' | 'empty' | 'error' }> {
   if (!title || !artist) return { lyrics: null, status: 'empty' };
-  const aSlug = slugifyHyphen(artist);
   const tSlug = slugifyHyphen(title);
-  if (!aSlug || !tSlug) return { lyrics: null, status: 'empty' };
-  try {
-    const res = await safeFetchText(
-      `https://www.songlyrics.com/${encodeURIComponent(aSlug)}/${encodeURIComponent(tSlug)}-lyrics/`,
-      {
-        'User-Agent': BROWSER_USER_AGENT,
-        Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
-        'Accept-Language': 'en-US,en;q=0.9',
-        Referer: 'https://www.songlyrics.com/',
-      },
-      MAX_METADATA_BYTES
-    );
-    if (
-      res.status === 403 ||
-      res.status === 429 ||
-      /just a moment\.\.\.|cf-browser-verification|challenge-platform/i.test(res.text)
-    ) {
-      return { lyrics: null, status: 'blocked' };
-    }
-    if (!res.ok) return { lyrics: null, status: 'empty' };
-    const m = res.text.match(/<p\b[^>]*id=(["'])songLyricsDiv\1[^>]*>([\s\S]*?)<\/p>/i);
-    if (m && m[2]) {
-      const lower = m[2].toLowerCase();
-      if (lower.includes('we do not have the lyrics for') || lower.includes('sorry, we have no')) {
-        return { lyrics: null, status: 'empty' };
+  const aFull = slugifyHyphen(artist);
+  const aNoThe = slugifyHyphen(artist.replace(/^the\s+/i, ''));
+  const artistSlugs = aNoThe && aNoThe !== aFull ? [aFull, aNoThe] : [aFull];
+  if (!tSlug) return { lyrics: null, status: 'empty' };
+
+  let sawBlocked = false;
+  let sawError = false;
+  for (const aSlug of artistSlugs) {
+    if (!aSlug) continue;
+    try {
+      const res = await safeFetchText(
+        `https://www.songlyrics.com/${encodeURIComponent(aSlug)}/${encodeURIComponent(tSlug)}-lyrics/`,
+        {
+          ...BROWSER_NAV_HEADERS,
+          Referer: 'https://www.songlyrics.com/',
+        },
+        MAX_METADATA_BYTES
+      );
+      if (isBlockedResponse(res.status, res.text)) {
+        sawBlocked = true;
+        continue;
       }
-      const parsed = htmlFragmentToPlainLyrics(m[2]);
-      if (parsed) return { lyrics: parsed, status: 'matched' };
+      if (!res.ok) continue;
+      const m = res.text.match(/<p\b[^>]*id=(["'])songLyricsDiv\1[^>]*>([\s\S]*?)<\/p>/i);
+      if (m && m[2]) {
+        const lower = m[2].toLowerCase();
+        if (lower.includes('we do not have the lyrics for') || lower.includes('sorry, we have no')) {
+          continue;
+        }
+        const parsed = htmlFragmentToPlainLyrics(m[2]);
+        if (parsed) return { lyrics: parsed, status: 'matched' };
+      }
+    } catch {
+      sawError = true;
     }
-    return { lyrics: null, status: 'empty' };
-  } catch {
-    return { lyrics: null, status: 'error' };
   }
+  return {
+    lyrics: null,
+    status: sawBlocked ? 'blocked' : sawError ? 'error' : 'empty',
+  };
 }
 
 async function fetchMultiSourceLyricsConsensus(
@@ -977,7 +1066,16 @@ async function fetchMultiSourceLyricsConsensus(
   const lrcRes =
     lrcSettled.status === 'fulfilled'
       ? lrcSettled.value
-      : { syncedLyrics: null, plainLyrics: null, durationSec: undefined, title: undefined, artist: undefined, album: undefined, instrumental: false };
+      : {
+          syncedLyrics: null,
+          plainLyrics: null,
+          durationSec: undefined,
+          title: undefined,
+          artist: undefined,
+          album: undefined,
+          instrumental: false,
+          status: 'error' as const,
+        };
   const azRes =
     azSettled.status === 'fulfilled'
       ? azSettled.value
@@ -1022,11 +1120,7 @@ async function fetchMultiSourceLyricsConsensus(
     },
     {
       source: 'LRCLIB',
-      status: lrcPlain
-        ? 'matched'
-        : lrcSettled.status === 'rejected'
-        ? 'error'
-        : 'empty',
+      status: lrcPlain ? 'matched' : lrcRes.status,
       text: lrcPlain,
       priority: 2,
       isEditorial: false,
@@ -1056,12 +1150,16 @@ async function fetchMultiSourceLyricsConsensus(
     rawLrcLines,
     reconciled.plainLyrics
   );
+  const blockedSources = attempts
+    .filter((a) => a.status === 'blocked')
+    .map((a) => a.source);
 
   return {
     geniusRes,
     lrcRes,
     reconciled,
     verifiedLrcLines,
+    blockedSources,
     geniusBlocked: Boolean(geniusRes.blocked || options?.directGeniusBlocked),
   };
 }
@@ -1178,10 +1276,14 @@ async function queryLrclib(
   artist?: string;
   album?: string;
   instrumental?: boolean;
+  status: 'matched' | 'blocked' | 'empty' | 'error';
 }> {
   if (!title && !artist) {
-    return { syncedLyrics: null, plainLyrics: null };
+    return { syncedLyrics: null, plainLyrics: null, status: 'empty' };
   }
+
+  let sawBlocked = false;
+  let sawError = false;
 
   if (title && artist) {
     try {
@@ -1193,7 +1295,9 @@ async function queryLrclib(
         qs.set('duration', String(Math.round(durationSec)));
       }
       const res = await safeFetchText(`https://lrclib.net/api/get?${qs.toString()}`);
-      if (res.ok && res.text) {
+      if (isBlockedResponse(res.status, res.text)) {
+        sawBlocked = true;
+      } else if (res.ok && res.text) {
         const data = JSON.parse(res.text);
         if (data && (data.syncedLyrics || data.plainLyrics)) {
           return {
@@ -1204,47 +1308,93 @@ async function queryLrclib(
             artist: data.artistName || artist,
             album: data.albumName || undefined,
             instrumental: Boolean(data.instrumental),
+            status: 'matched',
           };
         }
       }
     } catch {
-      // Fallback to LRCLIB search
+      sawError = true;
     }
   }
 
-  try {
-    const queryStr = [artist, title].filter(Boolean).join(' ');
-    const qs = new URLSearchParams({ q: queryStr });
-    const res = await safeFetchText(`https://lrclib.net/api/search?${qs.toString()}`);
-    if (res.ok && res.text) {
+  const cleanTitle = title.replace(/[’‘]/g, "'").replace(/[^\p{L}\p{N}\s'-]+/gu, ' ').replace(/\s+/g, ' ').trim();
+  const cleanArtist = artist.replace(/^the\s+/i, '').replace(/[’‘]/g, "'").replace(/\s+/g, ' ').trim();
+  const searchQueries = Array.from(
+    new Set(
+      [
+        [artist, title].filter(Boolean).join(' ').trim(),
+        [cleanArtist, cleanTitle].filter(Boolean).join(' ').trim(),
+        cleanTitle || title,
+      ].filter(Boolean)
+    )
+  );
+
+  for (const queryStr of searchQueries) {
+    try {
+      const qs = new URLSearchParams({ q: queryStr });
+      const res = await safeFetchText(`https://lrclib.net/api/search?${qs.toString()}`);
+      if (isBlockedResponse(res.status, res.text)) {
+        sawBlocked = true;
+        continue;
+      }
+      if (!res.ok || !res.text) continue;
       const list = JSON.parse(res.text);
-      if (Array.isArray(list) && list.length > 0) {
-        const sorted = [...list].sort((a, b) => {
-          const syncScoreA = a.syncedLyrics ? 2 : a.plainLyrics ? 1 : 0;
-          const syncScoreB = b.syncedLyrics ? 2 : b.plainLyrics ? 1 : 0;
-          if (syncScoreB !== syncScoreA) return syncScoreB - syncScoreA;
-          if (durationSec && typeof a.duration === 'number' && typeof b.duration === 'number') {
-            return Math.abs(a.duration - durationSec) - Math.abs(b.duration - durationSec);
-          }
-          return 0;
-        });
-        const best = sorted[0];
+      if (!Array.isArray(list) || list.length === 0) continue;
+
+      const ranked = (list as Array<{
+        syncedLyrics?: string;
+        plainLyrics?: string;
+        duration?: number;
+        trackName?: string;
+        artistName?: string;
+        albumName?: string;
+        instrumental?: boolean;
+      }>)
+        .filter((item) => Boolean(item?.syncedLyrics || item?.plainLyrics))
+        .map((item) => {
+          const sim = scoreTrackSimilarity(
+            String(item.trackName || ''),
+            String(item.artistName || ''),
+            title,
+            artist
+          );
+          const syncBonus = item.syncedLyrics ? 0.6 : 0;
+          const durPenalty =
+            durationSec && typeof item.duration === 'number'
+              ? Math.min(2.0, Math.abs(item.duration - durationSec) / 25)
+              : 0;
+          return {
+            item,
+            sim,
+            rank: sim + syncBonus - durPenalty,
+          };
+        })
+        .sort((a, b) => b.rank - a.rank);
+
+      const best = ranked[0];
+      const minSim = artist && title ? 2.5 : 1.0;
+      if (best && best.sim >= minSim) {
         return {
-          syncedLyrics: best.syncedLyrics || null,
-          plainLyrics: best.plainLyrics || null,
-          durationSec: typeof best.duration === 'number' ? best.duration : undefined,
-          title: best.trackName || title,
-          artist: best.artistName || artist,
-          album: best.albumName || undefined,
-          instrumental: Boolean(best.instrumental),
+          syncedLyrics: best.item.syncedLyrics || null,
+          plainLyrics: best.item.plainLyrics || null,
+          durationSec: typeof best.item.duration === 'number' ? best.item.duration : undefined,
+          title: best.item.trackName || title,
+          artist: best.item.artistName || artist,
+          album: best.item.albumName || undefined,
+          instrumental: Boolean(best.item.instrumental),
+          status: 'matched',
         };
       }
+    } catch {
+      sawError = true;
     }
-  } catch {
-    // Ignore search failure
   }
 
-  return { syncedLyrics: null, plainLyrics: null };
+  return {
+    syncedLyrics: null,
+    plainLyrics: null,
+    status: sawBlocked ? 'blocked' : sawError ? 'error' : 'empty',
+  };
 }
 
 const SPOTIFY_PITCH_CLASS_NAMES = [
@@ -1493,12 +1643,29 @@ async function lookupCatalogPreview(
   return result;
 }
 
-export async function resolveSongLinkOrQuery(params: {
-  url?: string;
-  query?: string;
-  title?: string;
-  artist?: string;
-}): Promise<ResolvedSongPayload> {
+export async function resolveSongLinkOrQuery(
+  params: {
+    url?: string;
+    query?: string;
+    title?: string;
+    artist?: string;
+  },
+  options?: SongLinkRequestOptions
+): Promise<ResolvedSongPayload> {
+  return requestCtx.run(options ?? {}, async () =>
+    resolveSongLinkOrQueryInner(params, options?.runtime ?? 'web')
+  );
+}
+
+async function resolveSongLinkOrQueryInner(
+  params: {
+    url?: string;
+    query?: string;
+    title?: string;
+    artist?: string;
+  },
+  runtime: 'web' | 'desktop'
+): Promise<ResolvedSongPayload> {
   let rawUrl = (params.url || '').trim();
   let rawQuery = (params.query || '').trim();
 
@@ -1564,9 +1731,11 @@ export async function resolveSongLinkOrQuery(params: {
       noticeParts.push(
         `Lyrics loaded from ${matchedSources[0] || lyricsSource || 'single source'} (other sites unavailable or blocked).`
       );
-    } else if (multi.geniusBlocked) {
+    } else if (multi.blockedSources.length > 0) {
       noticeParts.push(
-        'Lyric sites blocked this cloud IP. The desktop app queries all lyric sites directly from your PC.'
+        runtime === 'desktop'
+          ? `Lyric sites blocked this request (${multi.blockedSources.join(', ')}). Paste lyrics manually or load a local .lrc/.txt file below.`
+          : `Lyric sites blocked this cloud IP (${multi.blockedSources.join(', ')}). Paste lyrics manually, load a local .lrc/.txt file, or try the Desktop app.`
       );
     }
     if (preview.bpm) {
@@ -1835,7 +2004,6 @@ export async function resolveSongLinkOrQuery(params: {
   const finalPlainLyrics = multi.reconciled.plainLyrics;
   const lyricsSource = multi.reconciled.lyricsSource;
   const consensus = multi.reconciled.consensus;
-  if (multi.geniusBlocked) geniusWasBlocked = true;
 
   const finalTitle = lrc.title || catalogPreview.foundTitle || title || 'Resolved Track';
   const finalArtist = lrc.artist || catalogPreview.foundArtist || artist || '';
@@ -1861,9 +2029,11 @@ export async function resolveSongLinkOrQuery(params: {
     noticeParts.push(
       `Lyrics loaded from ${lyricsSource || 'single source'} (other sites unavailable or blocked).`
     );
-  } else if (geniusWasBlocked) {
+  } else if (multi.blockedSources.length > 0) {
     noticeParts.push(
-      'Lyric sites blocked this cloud IP. The desktop app queries all lyric sites directly from your PC.'
+      runtime === 'desktop'
+        ? `Lyric sites blocked this request (${multi.blockedSources.join(', ')}). Paste lyrics manually or load a local .lrc/.txt file below.`
+        : `Lyric sites blocked this cloud IP (${multi.blockedSources.join(', ')}). Paste lyrics manually, load a local .lrc/.txt file, or try the Desktop app.`
     );
   }
   if (catalogPreview.bpm) {
